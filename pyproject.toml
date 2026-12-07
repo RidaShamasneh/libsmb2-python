@@ -32,7 +32,7 @@ classifiers = [
 [project.urls]
 Homepage = "https://github.com/RidaShamasneh/libsmb2-python"
 Issues = "https://github.com/RidaShamasneh/libsmb2-python/issues"
-"Upstream libsmb2 (Ronnie Sahlberg)" = "https://github.com/sahlberg/libsmb2"
+"libsmb2 by Ronnie Sahlberg" = "https://github.com/sahlberg/libsmb2"
 
 [project.optional-dependencies]
 test = ["pytest"]
