@@ -1,7 +1,7 @@
 name: release
 
-# Manual only: Actions -> release -> Run workflow. Builds the sdist and the Linux x86_64 wheels
-# (CPython 3.8 - 3.15) and uploads them to TestPyPI. The wheels bundle libsmb2 as a shared library
+# Manual only: Actions -> release -> Run workflow, then pick the target (testpypi or pypi). Builds the
+# sdist and the Linux x86_64 wheels (CPython 3.8 - 3.15) and uploads them to the chosen index. The wheels bundle libsmb2 as a shared library
 # (libsmb2.so, built by .github/scripts/build-libsmb2.sh and copied in by auditwheel), like libnfs.
 #
 # The version is the one in pyproject.toml. It follows the libsmb2 version plus a post-release
@@ -9,6 +9,12 @@ name: release
 # accepts the same file twice, and skip-existing below would otherwise skip the upload without an error.
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: Where to publish
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
 
 jobs:
   build:
@@ -95,6 +101,7 @@ jobs:
 
   publish-testpypi:
     name: Publish to TestPyPI
+    if: inputs.target == 'testpypi'
     needs: [build, wheels]
     runs-on: ubuntu-24.04
     environment:
@@ -115,3 +122,25 @@ jobs:
         with:
           repository-url: https://test.pypi.org/legacy/
           skip-existing: true
+
+  publish-pypi:
+    name: Publish to PyPI
+    if: inputs.target == 'pypi'
+    needs: [build, wheels]
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/p/libsmb2
+    permissions:
+      id-token: write   # required for trusted publishing (OIDC)
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '{dist,wheels-*}'
+          path: dist/
+          merge-multiple: true
+
+      - run: ls -l dist/
+
+      # No skip-existing: re-uploading a version that is already on PyPI must fail loudly.
+      - uses: pypa/gh-action-pypi-publish@release/v1
