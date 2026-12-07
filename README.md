@@ -189,6 +189,13 @@ third_party/pybind11 pybind11 (submodule)
 tests/  install.py  CMakeLists.txt  pyproject.toml
 ```
 
+## Credits
+
+These bindings are owned by Rida Shamasneh (<ridahani@gmail.com>). [libsmb2](https://github.com/sahlberg/libsmb2), the C library
+they wrap, is the work of Ronnie Sahlberg and its contributors.
+
+Maintainer: Shihnaz Nasser (<shihnaznasser123@gmail.com>).
+
 ## License
 
 libsmb2 is LGPL-2.1-or-later and is linked into the extension module, so this package is distributed

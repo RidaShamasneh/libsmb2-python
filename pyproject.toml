@@ -7,6 +7,8 @@ name = "libsmb2"
 version = "7.0.0.post1"
 description = "Python bindings for libsmb2 (SMB2/3 client library)"
 requires-python = ">=3.8"
+authors = [{ name = "Rida Shamasneh", email = "ridahani@gmail.com" }]
+maintainers = [{ name = "Shihnaz Nasser", email = "shihnaznasser123@gmail.com" }]
 license = { text = "LGPL-2.1-or-later" }
 readme = "README.md"
 keywords = ["smb", "smb2", "smb3", "cifs", "libsmb2"]
