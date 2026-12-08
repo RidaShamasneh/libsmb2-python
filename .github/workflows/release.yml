@@ -6,9 +6,13 @@ name: release
 # .github/scripts/build-libsmb2.sh and copied in by auditwheel), like libnfs; the Windows wheels link it
 # statically.
 #
-# The version is the one in pyproject.toml. It follows the libsmb2 version plus a post-release
-# counter (7.0.0.post1, 7.0.0.post2, ...). Bump it in pyproject.toml before every run: TestPyPI never
-# accepts the same file twice, and skip-existing below would otherwise skip the upload without an error.
+# The base version is the one in pyproject.toml. It follows the libsmb2 version plus a post-release
+# counter (7.0.0.post1, 7.0.0.post2, ...). Bump it in pyproject.toml for every real release.
+#
+# TestPyPI never accepts the same file twice, so for target=testpypi the workflow publishes
+# <base>.devN instead, where N is one more than the highest <base>.devN already on TestPyPI
+# (7.0.0.post4 -> 7.0.0.post4.dev1 -> 7.0.0.post4.dev2 ...). The suffix is applied in each build job
+# only; nothing is committed back. target=pypi publishes the exact pyproject.toml version.
 on:
   workflow_dispatch:
     inputs:
@@ -18,8 +22,63 @@ on:
         options: [testpypi, pypi]
         default: testpypi
 
+# Two simultaneous TestPyPI runs would pick the same .devN.
+concurrency:
+  group: release-${{ inputs.target }}
+  cancel-in-progress: false
+
 jobs:
+  version:
+    name: Compute the version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: The version must look like 7.0.0.postN, then add .devN for TestPyPI
+        id: v
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          python -m pip install packaging
+          python - <<'PY'
+          import json, os, re, tomllib, urllib.error, urllib.request
+          from packaging.version import Version
+
+          base = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
+          print("base version:", base)
+          if not re.fullmatch(r"\d+\.\d+\.\d+\.post\d+", base):
+              raise SystemExit(f"::error::version {base!r} in pyproject.toml is not MAJOR.MINOR.PATCH.postN")
+
+          version = base
+          if os.environ["TARGET"] == "testpypi":
+              try:
+                  with urllib.request.urlopen("https://test.pypi.org/pypi/libsmb2/json", timeout=30) as r:
+                      existing = list(json.load(r)["releases"])
+              except urllib.error.HTTPError as e:
+                  if e.code != 404:   # 404: the project has no release on TestPyPI yet
+                      raise
+                  existing = []
+              b = Version(base)
+              devs = [
+                  Version(v).dev for v in existing
+                  if Version(v).dev is not None and Version(v).base_version == b.base_version
+                  and Version(v).post == b.post and Version(v).pre is None
+              ]
+              version = f"{base}.dev{max(devs, default=0) + 1}"
+              print("existing .dev versions:", sorted(devs))
+          print("version to publish:", version)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"version={version}\n")
+          PY
+
   build:
+    needs: version
     name: Build source distribution
     runs-on: ubuntu-24.04
     steps:
@@ -31,15 +90,12 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: The version must look like 7.0.0.postN
+      - name: Set the version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          python - <<'PY'
-          import re, tomllib
-          v = tomllib.load(open("pyproject.toml", "rb"))["project"]["version"]
-          print("version:", v)
-          if not re.fullmatch(r"\d+\.\d+\.\d+\.post\d+", v):
-              raise SystemExit(f"::error::version {v!r} in pyproject.toml is not MAJOR.MINOR.PATCH.postN")
-          PY
+          sed -E -i 's/^version = ".*"/version = "'"$VERSION"'"/' pyproject.toml
+          grep -n '^version' pyproject.toml
 
       - name: Build the sdist
         run: |
@@ -63,11 +119,19 @@ jobs:
 
   wheels:
     name: Build wheels (x86_64)
+    needs: version
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Set the version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sed -E -i 's/^version = ".*"/version = "'"$VERSION"'"/' pyproject.toml
+          grep -n '^version' pyproject.toml
 
       # pybind11 3.1 supports Python 3.9 - 3.15; 3.0.x is the last line that still supports 3.8.
       - name: Use pybind11 3.1.0
@@ -105,6 +169,7 @@ jobs:
   # Best effort: a failure here does not block the Linux wheels or the upload.
   wheels-windows:
     name: Build wheels (win-amd64)
+    needs: version
     runs-on: windows-2022
     continue-on-error: true
     defaults:
@@ -114,6 +179,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
+
+      - name: Set the version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sed -E -i 's/^version = ".*"/version = "'"$VERSION"'"/' pyproject.toml
+          grep -n '^version' pyproject.toml
 
       - name: Use pybind11 3.1.0
         run: |
