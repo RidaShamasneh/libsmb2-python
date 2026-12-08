@@ -17,6 +17,9 @@ run-name: release to ${{ inputs.target == 'pypi' && 'PyPI' || 'TestPyPI' }}
 # <base>.devN instead, where N is one more than the highest <base>.devN already on TestPyPI
 # (7.0.0.post4 -> 7.0.0.post4.dev1 -> 7.0.0.post4.dev2 ...). The suffix is applied in each build job
 # only; nothing is committed back. target=pypi publishes the exact pyproject.toml version.
+#
+# Each platform (Linux x86_64, Windows AMD64) and each CPython version per platform can be switched off in
+# the Run workflow dialog; everything is on by default. The sdist is always built.
 on:
   workflow_dispatch:
     inputs:
@@ -25,6 +28,78 @@ on:
         type: choice
         options: [testpypi, pypi]
         default: testpypi
+      linux:
+        description: Build the Linux x86_64 wheels
+        type: boolean
+        default: true
+      linux_py38:
+        description: "Linux x86_64: CPython 3.8"
+        type: boolean
+        default: true
+      linux_py39:
+        description: "Linux x86_64: CPython 3.9"
+        type: boolean
+        default: true
+      linux_py310:
+        description: "Linux x86_64: CPython 3.10"
+        type: boolean
+        default: true
+      linux_py311:
+        description: "Linux x86_64: CPython 3.11"
+        type: boolean
+        default: true
+      linux_py312:
+        description: "Linux x86_64: CPython 3.12"
+        type: boolean
+        default: true
+      linux_py313:
+        description: "Linux x86_64: CPython 3.13"
+        type: boolean
+        default: true
+      linux_py314:
+        description: "Linux x86_64: CPython 3.14"
+        type: boolean
+        default: true
+      linux_py315:
+        description: "Linux x86_64: CPython 3.15"
+        type: boolean
+        default: true
+      win:
+        description: Build the Windows AMD64 wheels
+        type: boolean
+        default: true
+      win_py38:
+        description: "Windows AMD64: CPython 3.8"
+        type: boolean
+        default: true
+      win_py39:
+        description: "Windows AMD64: CPython 3.9"
+        type: boolean
+        default: true
+      win_py310:
+        description: "Windows AMD64: CPython 3.10"
+        type: boolean
+        default: true
+      win_py311:
+        description: "Windows AMD64: CPython 3.11"
+        type: boolean
+        default: true
+      win_py312:
+        description: "Windows AMD64: CPython 3.12"
+        type: boolean
+        default: true
+      win_py313:
+        description: "Windows AMD64: CPython 3.13"
+        type: boolean
+        default: true
+      win_py314:
+        description: "Windows AMD64: CPython 3.14"
+        type: boolean
+        default: true
+      win_py315:
+        description: "Windows AMD64: CPython 3.15"
+        type: boolean
+        default: true
 
 # Two simultaneous TestPyPI runs would pick the same .devN.
 concurrency:
@@ -126,6 +201,7 @@ jobs:
   wheels:
     name: Build wheels (x86_64)
     needs: version
+    if: inputs.linux
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -139,43 +215,56 @@ jobs:
           sed -E -i 's/^version = ".*"/version = "'"$VERSION"'"/' pyproject.toml
           grep -n '^version' pyproject.toml
 
+      - name: Select the wheels to build
+        id: sel
+        env:
+          INPUTS: ${{ toJSON(inputs) }}
+        run: python .github/scripts/select-wheels.py linux
+
       # pybind11 3.1 supports Python 3.9 - 3.15; 3.0.x is the last line that still supports 3.8.
       - name: Use pybind11 3.1.0
+        if: steps.sel.outputs.modern != ''
         run: |
           git -C third_party/pybind11 fetch --depth 1 origin tag v3.1.0
           git -C third_party/pybind11 checkout v3.1.0
 
       - name: Build the wheels (Python 3.9 and later)
+        if: steps.sel.outputs.modern != ''
         uses: pypa/cibuildwheel@v4.3.5
         env:
           # Everything else (shared libsmb2, auditwheel, tests) is configured in pyproject.toml.
-          CIBW_BUILD: "cp39-* cp310-* cp311-* cp312-* cp313-* cp314-* cp315-*"
+          CIBW_BUILD: ${{ steps.sel.outputs.modern }}
 
       - uses: actions/setup-python@v5
+        if: steps.sel.outputs.legacy != ''
         with:
           python-version: '3.11'
 
       # cibuildwheel 4 dropped Python 3.8; 3.2.1 still builds it. It needs pybind11 3.0.x.
       - name: Use pybind11 3.0.1 for Python 3.8
+        if: steps.sel.outputs.legacy != ''
         run: |
           git -C third_party/pybind11 fetch --depth 1 origin tag v3.0.1
           git -C third_party/pybind11 checkout v3.0.1
 
       - name: Build the wheels (Python 3.8)
+        if: steps.sel.outputs.legacy != ''
         uses: pypa/cibuildwheel@v3.2.1
         env:
-          CIBW_BUILD: "cp38-*"
+          CIBW_BUILD: cp38-*
 
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-x86_64
           path: wheelhouse/*.whl
+          if-no-files-found: ignore
 
   # Windows wheels: libsmb2 is linked statically into the module (default build), so no DLL is bundled.
   # Best effort: a failure here does not block the Linux wheels or the upload.
   wheels-windows:
     name: Build wheels (win-amd64)
     needs: version
+    if: inputs.win
     runs-on: windows-2022
     continue-on-error: true
     defaults:
@@ -193,38 +282,50 @@ jobs:
           sed -E -i 's/^version = ".*"/version = "'"$VERSION"'"/' pyproject.toml
           grep -n '^version' pyproject.toml
 
+      - name: Select the wheels to build
+        id: sel
+        env:
+          INPUTS: ${{ toJSON(inputs) }}
+        run: python .github/scripts/select-wheels.py win
+
       - name: Use pybind11 3.1.0
+        if: steps.sel.outputs.modern != ''
         run: |
           git -C third_party/pybind11 fetch --depth 1 origin tag v3.1.0
           git -C third_party/pybind11 checkout v3.1.0
 
       - name: Build the wheels (Python 3.9 and later)
+        if: steps.sel.outputs.modern != ''
         uses: pypa/cibuildwheel@v4.3.5
         env:
-          CIBW_BUILD: "cp39-* cp310-* cp311-* cp312-* cp313-* cp314-* cp315-*"
+          CIBW_BUILD: ${{ steps.sel.outputs.modern }}
 
       - uses: actions/setup-python@v5
+        if: steps.sel.outputs.legacy != ''
         with:
           python-version: '3.11'
 
       - name: Use pybind11 3.0.1 for Python 3.8
+        if: steps.sel.outputs.legacy != ''
         run: |
           git -C third_party/pybind11 fetch --depth 1 origin tag v3.0.1
           git -C third_party/pybind11 checkout v3.0.1
 
       - name: Build the wheels (Python 3.8)
+        if: steps.sel.outputs.legacy != ''
         uses: pypa/cibuildwheel@v3.2.1
         env:
-          CIBW_BUILD: "cp38-*"
+          CIBW_BUILD: cp38-*
 
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-win-amd64
           path: wheelhouse/*.whl
+          if-no-files-found: ignore
 
   publish-testpypi:
     name: Publish v${{ needs.version.outputs.version }} to TestPyPI
-    if: inputs.target == 'testpypi'
+    if: ${{ !cancelled() && inputs.target == 'testpypi' && needs.build.result == 'success' && contains('success skipped', needs.wheels.result) && contains('success skipped', needs['wheels-windows'].result) }}
     needs: [version, build, wheels, wheels-windows]
     runs-on: ubuntu-24.04
     environment:
@@ -248,7 +349,7 @@ jobs:
 
   publish-pypi:
     name: Publish v${{ needs.version.outputs.version }} to PyPI
-    if: inputs.target == 'pypi'
+    if: ${{ !cancelled() && inputs.target == 'pypi' && needs.build.result == 'success' && contains('success skipped', needs.wheels.result) && contains('success skipped', needs['wheels-windows'].result) }}
     needs: [version, build, wheels, wheels-windows]
     runs-on: ubuntu-24.04
     environment:
