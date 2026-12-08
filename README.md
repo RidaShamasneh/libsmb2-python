@@ -15,6 +15,11 @@ Platform: Linux, macOS and other POSIX systems (the service loop uses `poll(2)`)
 
 ## Install
 
+Prebuilt wheels are published for Linux x86_64, Windows AMD64 and macOS arm64 (Apple silicon), CPython 3.8 to
+3.15: `pip install libsmb2`. Elsewhere pip builds from the source distribution, which needs the tools below.
+
+Building from source:
+
 ```bash
 git clone --recursive git@github.com:<you>/libsmb2-python.git
 cd libsmb2-python
@@ -23,7 +28,8 @@ source .venv/bin/activate
 ```
 
 `install.py` needs `git`, `cmake`, a C++ compiler and the Python headers
-(`sudo apt install build-essential cmake python3-dev`). Forgot `--recursive`? Run
+(`sudo apt install build-essential cmake python3-dev` on Debian/Ubuntu; on macOS
+`xcode-select --install` and `brew install cmake`). Forgot `--recursive`? Run
 `git submodule update --init --recursive`.
 
 Manual install: `pip install .` inside a virtualenv.
