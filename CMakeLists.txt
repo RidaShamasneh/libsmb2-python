@@ -1,6 +1,16 @@
 cmake_minimum_required(VERSION 3.15)
 project(libsmb2_python LANGUAGES C CXX)
 
+# Windows/MSVC: link the C and C++ runtime statically (/MT), so the wheel does not need the Microsoft Visual C++
+# Redistributable (MSVCP140.dll, VCRUNTIME140_1.dll). Python 3.8 ships vcruntime140.dll only, and a clean Windows
+# or a Server Core container has none of them, which made `import libsmb2` fail with "DLL load failed". The CRT
+# is not shared with other modules: no CRT objects (FILE*, malloc'ed memory) cross the module boundary.
+# Must be set before the targets are created. Turn off with -DLIBSMB2_STATIC_CRT=OFF.
+option(LIBSMB2_STATIC_CRT "MSVC: link the runtime statically (/MT) instead of needing the VC++ redistributable" ON)
+if(MSVC AND LIBSMB2_STATIC_CRT)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 # Two ways to get libsmb2:
 #
 #   default                 build the bundled third_party/libsmb2 as a static library and link it into the

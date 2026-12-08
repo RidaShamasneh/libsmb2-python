@@ -76,3 +76,5 @@ manylinux-x86_64-image = "manylinux2014"
 archs = ["AMD64"]
 # No before-all and no repair step: the default build links the bundled libsmb2 statically into the module,
 # so the wheel needs no separate DLL.
+# CMakeLists.txt also links the MSVC runtime statically (/MT), so the wheel does not need the Visual C++
+# Redistributable either.
