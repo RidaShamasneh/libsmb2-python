@@ -19,9 +19,8 @@ run-name: release to ${{ inputs.target == 'pypi' && 'PyPI' || 'TestPyPI' }}
 # only; nothing is committed back. target=pypi publishes the exact pyproject.toml version.
 #
 # Each platform (Linux x86_64, Windows AMD64, macOS arm64) can be switched off in the Run workflow dialog, and
-# so can each CPython version on Linux and Windows; everything is on by default. GitHub allows 25 inputs per
-# workflow, so macOS takes its versions as one space-separated list (mac_versions) instead of one toggle each.
-# The sdist is always built.
+# each one takes the CPython versions to build as a space-separated list (linux_versions, win_versions,
+# mac_versions; default: all of 3.8 - 3.15). The sdist is always built.
 on:
   workflow_dispatch:
     inputs:
@@ -34,74 +33,18 @@ on:
         description: Build the Linux x86_64 wheels
         type: boolean
         default: true
-      linux_py38:
-        description: "Linux x86_64: CPython 3.8"
-        type: boolean
-        default: true
-      linux_py39:
-        description: "Linux x86_64: CPython 3.9"
-        type: boolean
-        default: true
-      linux_py310:
-        description: "Linux x86_64: CPython 3.10"
-        type: boolean
-        default: true
-      linux_py311:
-        description: "Linux x86_64: CPython 3.11"
-        type: boolean
-        default: true
-      linux_py312:
-        description: "Linux x86_64: CPython 3.12"
-        type: boolean
-        default: true
-      linux_py313:
-        description: "Linux x86_64: CPython 3.13"
-        type: boolean
-        default: true
-      linux_py314:
-        description: "Linux x86_64: CPython 3.14"
-        type: boolean
-        default: true
-      linux_py315:
-        description: "Linux x86_64: CPython 3.15"
-        type: boolean
-        default: true
+      linux_versions:
+        description: "Linux x86_64: CPython versions, space separated"
+        type: string
+        default: "3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15"
       win:
         description: Build the Windows AMD64 wheels
         type: boolean
         default: true
-      win_py38:
-        description: "Windows AMD64: CPython 3.8"
-        type: boolean
-        default: true
-      win_py39:
-        description: "Windows AMD64: CPython 3.9"
-        type: boolean
-        default: true
-      win_py310:
-        description: "Windows AMD64: CPython 3.10"
-        type: boolean
-        default: true
-      win_py311:
-        description: "Windows AMD64: CPython 3.11"
-        type: boolean
-        default: true
-      win_py312:
-        description: "Windows AMD64: CPython 3.12"
-        type: boolean
-        default: true
-      win_py313:
-        description: "Windows AMD64: CPython 3.13"
-        type: boolean
-        default: true
-      win_py314:
-        description: "Windows AMD64: CPython 3.14"
-        type: boolean
-        default: true
-      win_py315:
-        description: "Windows AMD64: CPython 3.15"
-        type: boolean
-        default: true
+      win_versions:
+        description: "Windows AMD64: CPython versions, space separated"
+        type: string
+        default: "3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15"
       mac:
         description: Build the macOS arm64 wheels
         type: boolean
