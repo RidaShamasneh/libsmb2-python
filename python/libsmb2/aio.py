@@ -21,11 +21,11 @@ Cancelling a task that awaits a request (including via asyncio.wait_for) asks th
 """
 import asyncio
 import functools
-import select
 from collections import deque
 from typing import Dict, List, Optional, Tuple
 
 from . import constants as C
+from ._libsmb2 import POLLOUT as _POLLOUT   # the event bit libsmb2 uses on this platform
 from . import (DirEntry, NotifyOverflow, Request, Session, SMBError, decode_directory_buffer)
 from .files import DISPOSITION, access_for, parse_mode  # noqa: F401  (re-exported helpers)
 
@@ -83,7 +83,13 @@ class AsyncSession:
         fd = self.session.fileno()
         if self._fd != fd:
             self._unwatch()
-            loop.add_reader(fd, self._on_event)
+            try:
+                loop.add_reader(fd, self._on_event)
+            except NotImplementedError:
+                raise RuntimeError(
+                    "this event loop cannot watch sockets (Windows default ProactorEventLoop); use "
+                    "asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy()) before asyncio.run()"
+                ) from None
             self._fd = fd
         self._sync_writer()
         if self._tick is None:
@@ -92,7 +98,7 @@ class AsyncSession:
     def _sync_writer(self) -> None:
         if self._fd is None or self._loop is None:
             return
-        want = bool(self.session.events() & select.POLLOUT)
+        want = bool(self.session.events() & _POLLOUT)
         if want and not self._writing:
             self._loop.add_writer(self._fd, self._on_event)
             self._writing = True

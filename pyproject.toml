@@ -25,6 +25,7 @@ classifiers = [
   "Programming Language :: C",
   "Programming Language :: C++",
   "Operating System :: POSIX",
+  "Operating System :: Microsoft :: Windows",
   "License :: OSI Approved :: GNU Lesser General Public License v2 or later (LGPLv2+)",
   "Topic :: System :: Filesystems",
 ]
@@ -51,9 +52,6 @@ build = "cp38-* cp39-* cp310-* cp311-* cp312-* cp313-* cp314-* cp315-*"
 skip = "*-musllinux_* cp3??t-*"            # glibc only, no free-threaded builds
 enable = ["cpython-prerelease"]            # 3.15 is still a pre-release
 build-verbosity = 1
-# Build libsmb2 once per container as a shared library (libsmb2.so); the wheel links to it and
-# auditwheel copies it into the wheel (libsmb2.libs/), like the libnfs wheels do.
-before-all = "bash .github/scripts/build-libsmb2.sh"
 test-extras = ["test"]
 # Live tests skip themselves without SMB_SERVER; the codec and decoder tests run offline.
 test-command = "pytest {project}/tests -q"
@@ -61,6 +59,20 @@ test-command = "pytest {project}/tests -q"
 [tool.cibuildwheel.linux]
 archs = ["x86_64"]
 manylinux-x86_64-image = "manylinux_2_28"
+# Build libsmb2 once per container as a shared library (libsmb2.so); the wheel links to it and
+# auditwheel copies it into the wheel (libsmb2.libs/), like the libnfs wheels do.
+before-all = "bash .github/scripts/build-libsmb2.sh"
 environment = { CMAKE_ARGS = "-DLIBSMB2_USE_SYSTEM=ON" }
 # auditwheel copies libsmb2.so into the wheel; it must be able to find it.
 repair-wheel-command = "LD_LIBRARY_PATH=/usr/local/lib auditwheel repair -w {dest_dir} {wheel}"
+
+# Wheels built in the older manylinux2014 image also get the manylinux2014 tag, which pip older than 20.3
+# understands (Ubuntu 20.04's Python 3.8 ships pip 20.0.2). Only the oldest Python needs this.
+[[tool.cibuildwheel.overrides]]
+select = "cp38-*"
+manylinux-x86_64-image = "manylinux2014"
+
+[tool.cibuildwheel.windows]
+archs = ["AMD64"]
+# No before-all and no repair step: the default build links the bundled libsmb2 statically into the module,
+# so the wheel needs no separate DLL.

@@ -1,9 +1,17 @@
 // Python binding for libsmb2: synchronous client API.
+// The Windows socket headers must come before the Python headers.
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <poll.h>
+#endif
+#include <fcntl.h>
+
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
-
-#include <fcntl.h>
-#include <poll.h>
 
 #include <algorithm>
 #include <atomic>
@@ -28,6 +36,15 @@ extern "C" {
 }
 
 namespace py = pybind11;
+
+// poll(2) on POSIX, WSAPoll on Windows. libsmb2 uses the platform's own POLLIN/POLLOUT values.
+#ifdef _WIN32
+using PollFd = WSAPOLLFD;
+static inline int poll_socket(PollFd* pfd, int timeout_ms) { return WSAPoll(pfd, 1, timeout_ms); }
+#else
+using PollFd = struct pollfd;
+static inline int poll_socket(PollFd* pfd, int timeout_ms) { return ::poll(pfd, 1, timeout_ms); }
+#endif
 
 // Raise OSError(errno, message). Python maps the errno to FileNotFoundError,
 // PermissionError, and so on.
@@ -1040,23 +1057,35 @@ private:
         {
             raise_oserror(ECONNRESET, "connection is broken; disconnect and reconnect");
         }
-        struct pollfd pfd;
+        PollFd pfd;
         std::memset(&pfd, 0, sizeof(pfd));
-        pfd.fd = static_cast<int>(smb2_get_fd(m_smb2));
-        pfd.events = static_cast<short>(smb2_which_events(m_smb2));
-        if (pfd.fd < 0)
+        const t_socket sock = smb2_get_fd(m_smb2);
+#ifdef _WIN32
+        if (sock == INVALID_SOCKET)
+#else
+        if (sock < 0)
+#endif
         {
             raise_oserror(ENOTCONN, "no socket");
         }
+        pfd.fd = sock;
+        pfd.events = static_cast<short>(smb2_which_events(m_smb2));
         int rc;
         {
             py::gil_scoped_release nogil;
-            rc = ::poll(&pfd, 1, timeout_ms);
+            rc = poll_socket(&pfd, timeout_ms);
         }
+#ifdef _WIN32
+        if (rc < 0)
+        {
+            raise_oserror(EIO, "WSAPoll failed");
+        }
+#else
         if (rc < 0 && errno != EINTR)
         {
             raise_oserror(errno, "poll failed");
         }
+#endif
         if (PyErr_CheckSignals() != 0)
         {
             throw py::error_already_set();   // KeyboardInterrupt etc.
@@ -1184,6 +1213,9 @@ private:
 PYBIND11_MODULE(_libsmb2, m)
 {
     m.doc() = "Python bindings for libsmb2";
+    // The event bits Session.events() uses, for event-loop integration (they differ between platforms).
+    m.attr("POLLIN") = py::int_(static_cast<int>(POLLIN));
+    m.attr("POLLOUT") = py::int_(static_cast<int>(POLLOUT));
     py::class_<Session>(m, "Session")
         .def(py::init<>())
         .def("connect", &Session::connect, py::arg("server"), py::arg("share"), py::arg("user"), py::arg("password"),

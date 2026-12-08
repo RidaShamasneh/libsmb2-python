@@ -35,3 +35,7 @@ target_link_libraries(_libsmb2 PRIVATE ${SMB2_LIBRARY})
 target_include_directories(_libsmb2 PRIVATE ${SMB2_INCLUDE_DIR})
 
 install(TARGETS _libsmb2 DESTINATION libsmb2)
+
+if(WIN32)
+  target_link_libraries(_libsmb2 PRIVATE ws2_32)
+endif()

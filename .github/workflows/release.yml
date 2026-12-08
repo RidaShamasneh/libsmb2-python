@@ -1,8 +1,10 @@
 name: release
 
 # Manual only: Actions -> release -> Run workflow, then pick the target (testpypi or pypi). Builds the
-# sdist and the Linux x86_64 wheels (CPython 3.8 - 3.15) and uploads them to the chosen index. The wheels bundle libsmb2 as a shared library
-# (libsmb2.so, built by .github/scripts/build-libsmb2.sh and copied in by auditwheel), like libnfs.
+# sdist, the Linux x86_64 wheels and the Windows AMD64 wheels (CPython 3.8 - 3.15) and uploads them to the
+# chosen index. The Linux wheels bundle libsmb2 as a shared library (libsmb2.so, built by
+# .github/scripts/build-libsmb2.sh and copied in by auditwheel), like libnfs; the Windows wheels link it
+# statically.
 #
 # The version is the one in pyproject.toml. It follows the libsmb2 version plus a post-release
 # counter (7.0.0.post1, 7.0.0.post2, ...). Bump it in pyproject.toml before every run: TestPyPI never
@@ -99,10 +101,53 @@ jobs:
           name: wheels-x86_64
           path: wheelhouse/*.whl
 
+  # Windows wheels: libsmb2 is linked statically into the module (default build), so no DLL is bundled.
+  # Best effort: a failure here does not block the Linux wheels or the upload.
+  wheels-windows:
+    name: Build wheels (win-amd64)
+    runs-on: windows-2022
+    continue-on-error: true
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Use pybind11 3.1.0
+        run: |
+          git -C third_party/pybind11 fetch --depth 1 origin tag v3.1.0
+          git -C third_party/pybind11 checkout v3.1.0
+
+      - name: Build the wheels (Python 3.9 and later)
+        uses: pypa/cibuildwheel@v4.3.5
+        env:
+          CIBW_BUILD: "cp39-* cp310-* cp311-* cp312-* cp313-* cp314-* cp315-*"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Use pybind11 3.0.1 for Python 3.8
+        run: |
+          git -C third_party/pybind11 fetch --depth 1 origin tag v3.0.1
+          git -C third_party/pybind11 checkout v3.0.1
+
+      - name: Build the wheels (Python 3.8)
+        uses: pypa/cibuildwheel@v3.2.1
+        env:
+          CIBW_BUILD: "cp38-*"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-win-amd64
+          path: wheelhouse/*.whl
+
   publish-testpypi:
     name: Publish to TestPyPI
     if: inputs.target == 'testpypi'
-    needs: [build, wheels]
+    needs: [build, wheels, wheels-windows]
     runs-on: ubuntu-24.04
     environment:
       name: testpypi
@@ -126,7 +171,7 @@ jobs:
   publish-pypi:
     name: Publish to PyPI
     if: inputs.target == 'pypi'
-    needs: [build, wheels]
+    needs: [build, wheels, wheels-windows]
     runs-on: ubuntu-24.04
     environment:
       name: pypi
