@@ -22,6 +22,7 @@ from . import files
 from .files import SMBFile
 from .dirinfo import DirEntry, decode_directory_buffer
 from .constants import *  # noqa: F401,F403  (re-exported for convenience)
+import socket as _socket  # noqa: F401  (importing it also starts Winsock on Windows, which libsmb2 needs)
 from ._libsmb2 import Session as _Session
 
 __all__ = ["Session", "Request", "SMBError", "NotifyOverflow", "CreateResult", "Change", "DirEntry", "SMBFile",
@@ -227,7 +228,7 @@ class Session(_Session):
     # ------------------------------------------------------------------ ioctl
     def ioctl_async(self, file_id: bytes, ctl_code: int, data: bytes = b"", *, max_output: int = 0,
                     fsctl: bool = True) -> Request:
-        """Queue an IOCTL/FSCTL. max_output=0 lets libsmb2 choose."""
+        """Queue an IOCTL/FSCTL. max_output=0 lets libsmb2 choose; it never sends exactly 0 (see README)."""
         rid = self.submit_ioctl(file_id, ctl_code, bytes(data), max_output, constants.IOCTL_IS_FSCTL if fsctl else 0)
         return Request(self, rid, lambda r: r["output"])
 
@@ -237,7 +238,7 @@ class Session(_Session):
 
     def request_resiliency(self, file_id: bytes, timeout_ms: int = 30000) -> None:
         """FSCTL_LMR_REQUEST_RESILIENCY: ask the server to keep the handle for timeout_ms after a network drop.
-        Windows accepts this; Samba 4.23 answers INVALID_DEVICE_REQUEST."""
+        Samba does not implement this FSCTL (it answers INVALID_DEVICE_REQUEST); Windows does."""
         self.ioctl(file_id, constants.FSCTL_LMR_REQUEST_RESILIENCY, _struct.pack("<II", timeout_ms, 0))
 
     # ------------------------------------------------------------------ lock

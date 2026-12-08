@@ -1213,6 +1213,17 @@ private:
 PYBIND11_MODULE(_libsmb2, m)
 {
     m.doc() = "Python bindings for libsmb2";
+#ifdef _WIN32
+    // libsmb2 opens sockets itself, so Winsock must be started first (calls are reference counted).
+    {
+        WSADATA wsa;
+        const int rc = WSAStartup(MAKEWORD(2, 2), &wsa);
+        if (rc != 0)
+        {
+            throw std::runtime_error("WSAStartup failed with error " + std::to_string(rc));
+        }
+    }
+#endif
     // The event bits Session.events() uses, for event-loop integration (they differ between platforms).
     m.attr("POLLIN") = py::int_(static_cast<int>(POLLIN));
     m.attr("POLLOUT") = py::int_(static_cast<int>(POLLOUT));
