@@ -11,7 +11,7 @@ upstream release (v7.0.0) and linked statically, so the wheel has no separate `l
 * **Create contexts**: leases, durable handles, maximal access, query-on-disk-id and more, encoded and
   decoded in `libsmb2.createctx`.
 
-Platform: Linux and other POSIX systems (the service loop uses `poll(2)`). Python 3.9 or newer.
+Platform: Linux, macOS and other POSIX systems (the service loop uses `poll(2)`). Python 3.9 or newer.
 
 ## Install
 

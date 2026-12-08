@@ -26,6 +26,7 @@ classifiers = [
   "Programming Language :: C++",
   "Operating System :: POSIX",
   "Operating System :: Microsoft :: Windows",
+  "Operating System :: MacOS",
   "License :: OSI Approved :: GNU Lesser General Public License v2 or later (LGPLv2+)",
   "Topic :: System :: Filesystems",
 ]
@@ -78,3 +79,9 @@ archs = ["AMD64"]
 # so the wheel needs no separate DLL.
 # CMakeLists.txt also links the MSVC runtime statically (/MT), so the wheel does not need the Visual C++
 # Redistributable either.
+
+[tool.cibuildwheel.macos]
+archs = ["arm64"]
+# No before-all and no repair step: the default build links the bundled libsmb2 statically into the module,
+# so the wheel needs no separate dylib. 11.0 is the first macOS release that runs on Apple silicon.
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }
