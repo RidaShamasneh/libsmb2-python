@@ -1,5 +1,9 @@
 name: release
 
+# The run title can only use `inputs`/`github`, so it shows the target; the computed version (which includes
+# the .devN for TestPyPI) is in the publish job names and in the run summary.
+run-name: release to ${{ inputs.target == 'pypi' && 'PyPI' || 'TestPyPI' }}
+
 # Manual only: Actions -> release -> Run workflow, then pick the target (testpypi or pypi). Builds the
 # sdist, the Linux x86_64 wheels and the Windows AMD64 wheels (CPython 3.8 - 3.15) and uploads them to the
 # chosen index. The Linux wheels bundle libsmb2 as a shared library (libsmb2.so, built by
@@ -75,6 +79,8 @@ jobs:
           print("version to publish:", version)
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"version={version}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write(f"### Releasing libsmb2 v{version} to {'TestPyPI' if os.environ['TARGET'] == 'testpypi' else 'PyPI'}\n")
           PY
 
   build:
@@ -217,9 +223,9 @@ jobs:
           path: wheelhouse/*.whl
 
   publish-testpypi:
-    name: Publish to TestPyPI
+    name: Publish v${{ needs.version.outputs.version }} to TestPyPI
     if: inputs.target == 'testpypi'
-    needs: [build, wheels, wheels-windows]
+    needs: [version, build, wheels, wheels-windows]
     runs-on: ubuntu-24.04
     environment:
       name: testpypi
@@ -241,9 +247,9 @@ jobs:
           skip-existing: true
 
   publish-pypi:
-    name: Publish to PyPI
+    name: Publish v${{ needs.version.outputs.version }} to PyPI
     if: inputs.target == 'pypi'
-    needs: [build, wheels, wheels-windows]
+    needs: [version, build, wheels, wheels-windows]
     runs-on: ubuntu-24.04
     environment:
       name: pypi
