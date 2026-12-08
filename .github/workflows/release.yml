@@ -324,7 +324,7 @@ jobs:
           if-no-files-found: ignore
 
   publish-testpypi:
-    name: Publish v${{ needs.version.outputs.version }} to TestPyPI
+    name: Publish to TestPyPI v${{ needs.version.outputs.version }}
     if: ${{ !cancelled() && inputs.target == 'testpypi' && needs.build.result == 'success' && contains('success skipped', needs.wheels.result) && contains('success skipped', needs['wheels-windows'].result) }}
     needs: [version, build, wheels, wheels-windows]
     runs-on: ubuntu-24.04
@@ -348,7 +348,7 @@ jobs:
           skip-existing: true
 
   publish-pypi:
-    name: Publish v${{ needs.version.outputs.version }} to PyPI
+    name: Publish to PyPI v${{ needs.version.outputs.version }}
     if: ${{ !cancelled() && inputs.target == 'pypi' && needs.build.result == 'success' && contains('success skipped', needs.wheels.result) && contains('success skipped', needs['wheels-windows'].result) }}
     needs: [version, build, wheels, wheels-windows]
     runs-on: ubuntu-24.04
