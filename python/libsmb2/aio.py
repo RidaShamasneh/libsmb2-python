@@ -21,6 +21,8 @@ Cancelling a task that awaits a request (including via asyncio.wait_for) asks th
 """
 import asyncio
 import functools
+import select as _select
+import threading
 from collections import deque
 from typing import Dict, List, Optional, Tuple
 
@@ -32,9 +34,55 @@ from .files import DISPOSITION, access_for, parse_mode  # noqa: F401  (re-export
 __all__ = ["AsyncSession"]
 
 
+class _ThreadWatcher(threading.Thread):
+    """Wakes the event loop when the session socket is readable (or writable), for event loops that cannot
+    watch sockets themselves, such as Windows' default ProactorEventLoop. The loop does all the real work."""
+
+    def __init__(self, loop, fd, callback, want_write):
+        super().__init__(daemon=True, name="libsmb2-socket-watch")
+        self._loop, self._fd, self._callback, self._want_write = loop, fd, callback, want_write
+        self._halt = threading.Event()
+
+    def run(self):
+        while not self._halt.is_set():
+            try:
+                r, w, _ = _select.select([self._fd], [self._fd] if self._want_write() else [], [], 0.05)
+            except (OSError, ValueError):                  # socket closed under us
+                break
+            if self._halt.is_set():
+                break
+            if r or w:
+                done = threading.Event()
+                try:
+                    self._loop.call_soon_threadsafe(self._fire, done)
+                except RuntimeError:                         # event loop closed
+                    break
+                done.wait(1.0)                               # let the loop drain the socket before looking again
+
+    def _fire(self, done):
+        try:
+            if not self._halt.is_set():
+                self._callback()
+        finally:
+            done.set()
+
+    def stop(self):
+        # No join: this is called from the loop thread while the watcher may be waiting for the loop, and the
+        # thread exits on its own within one select timeout.
+        self._halt.set()
+
+
 class AsyncSession:
-    def __init__(self, session: Optional[Session] = None):
+    """`watcher` chooses how the socket is watched: "auto" (default) registers it with the event loop and falls
+    back to a helper thread when the loop cannot watch sockets (Windows' default ProactorEventLoop); "loop" or
+    "thread" force one way."""
+
+    def __init__(self, session: Optional[Session] = None, *, watcher: str = "auto"):
+        if watcher not in ("auto", "loop", "thread"):
+            raise ValueError("watcher must be 'auto', 'loop' or 'thread'")
         self.session = session if session is not None else Session()
+        self._watcher_mode = watcher
+        self._thread: Optional[_ThreadWatcher] = None
         self._futs: Dict[int, Tuple[Request, asyncio.Future]] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._fd: Optional[int] = None
@@ -83,13 +131,17 @@ class AsyncSession:
         fd = self.session.fileno()
         if self._fd != fd:
             self._unwatch()
-            try:
-                loop.add_reader(fd, self._on_event)
-            except NotImplementedError:
-                raise RuntimeError(
-                    "this event loop cannot watch sockets (Windows default ProactorEventLoop); use "
-                    "asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy()) before asyncio.run()"
-                ) from None
+            use_thread = self._watcher_mode == "thread"
+            if not use_thread:
+                try:
+                    loop.add_reader(fd, self._on_event)
+                except NotImplementedError:
+                    if self._watcher_mode == "loop":
+                        raise RuntimeError("this event loop cannot watch sockets; use watcher='auto' or 'thread'") from None
+                    use_thread = True
+            if use_thread:
+                self._thread = _ThreadWatcher(loop, fd, self._on_event, lambda: self._writing)
+                self._thread.start()
             self._fd = fd
         self._sync_writer()
         if self._tick is None:
@@ -99,7 +151,9 @@ class AsyncSession:
         if self._fd is None or self._loop is None:
             return
         want = bool(self.session.events() & _POLLOUT)
-        if want and not self._writing:
+        if self._thread is not None:                         # the helper thread reads this flag
+            self._writing = want
+        elif want and not self._writing:
             self._loop.add_writer(self._fd, self._on_event)
             self._writing = True
         elif not want and self._writing:
@@ -107,7 +161,10 @@ class AsyncSession:
             self._writing = False
 
     def _unwatch(self) -> None:
-        if self._loop is not None and self._fd is not None:
+        if self._thread is not None:
+            self._thread.stop()
+            self._thread = None
+        elif self._loop is not None and self._fd is not None:
             try:
                 self._loop.remove_reader(self._fd)
                 if self._writing:
@@ -171,11 +228,11 @@ class AsyncSession:
     def _submit(self, make) -> asyncio.Future:
         if self._busy:
             raise RuntimeError("session is connecting or disconnecting")
+        self._watch()                                       # before queueing: a failure here leaves nothing behind
         req = make()
         fut = asyncio.get_running_loop().create_future()
         self._futs[req.id] = (req, fut)
         fut.add_done_callback(functools.partial(self._on_future_done, req.id))
-        self._watch()
         self._on_event()                                    # send it now instead of waiting for the next event
         return fut
 

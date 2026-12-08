@@ -206,7 +206,9 @@ def test_query_info_file_and_fs(smb, new_file):
         basic = smb.query_info(h.file_id, C.FILE_BASIC_INFORMATION)
         assert abs(libsmb2.unix_from_filetime(basic["last_write_time"]) - time.time()) < 3600 * 24
         full = smb.query_info(h.file_id)                                  # FILE_ALL_INFORMATION
-        assert full["end_of_file"] == 4096 and full["name"].replace("\\", "/").endswith(new_file)
+        assert full["end_of_file"] == 4096
+        # Samba fills in the name; Windows servers return it empty in FILE_ALL_INFORMATION.
+        assert full["name"] == "" or full["name"].replace("\\", "/").endswith(new_file)
         fs = smb.query_fs_info(h.file_id, C.FS_SIZE_INFORMATION)
         assert fs["total_allocation_units"] > 0 and fs["bytes_per_sector"] > 0
         attrs = smb.query_fs_info(h.file_id, C.FS_ATTRIBUTE_INFORMATION)

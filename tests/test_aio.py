@@ -16,26 +16,32 @@ def run(coro):
     return asyncio.run(coro)
 
 
-async def _connect():
-    s = AsyncSession()
+# "thread" is the fallback used on Windows' default event loop; run the main tests both ways.
+WATCHERS = ["auto", "thread"]
+
+
+async def _connect(watcher="auto"):
+    s = AsyncSession(watcher=watcher)
     await s.connect(SERVER, os.environ.get("SMB_SHARE", "testshare"), os.environ.get("SMB_USER", ""),
                     os.environ.get("SMB_PASSWORD", ""), timeout=15)
     return s
 
 
-def test_echo_gather():
+@pytest.mark.parametrize("watcher", WATCHERS)
+def test_echo_gather(watcher):
     async def main():
-        async with await _connect() as s:
+        async with await _connect(watcher) as s:
             await asyncio.gather(*(s.echo() for _ in range(20)))
     run(main())
 
 
-def test_file_roundtrip():
+@pytest.mark.parametrize("watcher", WATCHERS)
+def test_file_roundtrip(watcher):
     name = f"aio-{uuid.uuid4().hex}.bin"
     data = os.urandom(1_500_000)
 
     async def main():
-        async with await _connect() as s:
+        async with await _connect(watcher) as s:
             assert await s.write_file(name, data) == len(data)
             assert await s.read_file(name) == data
             h = await s.create(name, desired_access=0x00010000 | 0x80, disposition=1)
