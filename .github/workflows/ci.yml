@@ -1,5 +1,13 @@
 name: ci
-on: [push, pull_request]
+on:
+  push:
+    branches: [master]   # PR branches run through the pull_request event only, so a push is not tested twice
+  pull_request:
+
+# A new push to the same PR (or to master) cancels the run still going for the previous one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   build-and-test:
     runs-on: ubuntu-24.04          # pinned: ubuntu-latest (26.04) has no Python 3.9
