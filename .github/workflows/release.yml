@@ -19,7 +19,7 @@ run-name: release to ${{ inputs.target == 'pypi' && 'PyPI' || 'TestPyPI' }}
 # only; nothing is committed back. target=pypi publishes the exact pyproject.toml version.
 #
 # Each platform (Linux x86_64, Linux aarch64, Windows AMD64, macOS arm64) can be switched off in the Run workflow dialog, and
-# each one takes the CPython versions to build as a space-separated list (linux_versions, win_versions,
+# each one takes the CPython versions to build as a space-separated list (linux_versions, linux_aarch64_versions, win_versions,
 # mac_versions; default: all of 3.8 - 3.15). The sdist is always built.
 on:
   workflow_dispatch:
@@ -34,13 +34,17 @@ on:
         type: boolean
         default: true
       linux_versions:
-        description: "Linux x86_64 and aarch64: CPython versions, space separated"
+        description: "Linux x86_64: CPython versions, space separated"
         type: string
         default: "3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15"
       linux_aarch64:
-        description: "Build the Linux aarch64 wheels (CPython versions: see linux_versions)"
+        description: Build the Linux aarch64 wheels
         type: boolean
         default: true
+      linux_aarch64_versions:
+        description: "Linux aarch64: CPython versions, space separated"
+        type: string
+        default: "3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15"
       win:
         description: Build the Windows AMD64 wheels
         type: boolean
@@ -217,7 +221,7 @@ jobs:
           if-no-files-found: ignore
 
   # Linux aarch64 wheels: same recipe as x86_64 (shared libsmb2.so bundled by auditwheel), built natively on an
-  # arm64 runner and using the linux_versions list.
+  # arm64 runner and taking its CPython versions from linux_aarch64_versions.
   wheels-aarch64:
     name: Build wheels (aarch64)
     needs: version
@@ -239,7 +243,7 @@ jobs:
         id: sel
         env:
           INPUTS: ${{ toJSON(inputs) }}
-        run: python .github/scripts/select-wheels.py linux
+        run: python .github/scripts/select-wheels.py linux_aarch64
 
       # pybind11 3.1 supports Python 3.9 - 3.15; 3.0.x is the last line that still supports 3.8.
       - name: Use pybind11 3.1.0
