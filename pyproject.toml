@@ -58,8 +58,10 @@ test-extras = ["test"]
 test-command = "pytest {project}/tests -q"
 
 [tool.cibuildwheel.linux]
+# The release workflow builds aarch64 natively on an arm64 runner and selects it with CIBW_ARCHS_LINUX.
 archs = ["x86_64"]
 manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"
 # Build libsmb2 once per container as a shared library (libsmb2.so); the wheel links to it and
 # auditwheel copies it into the wheel (libsmb2.libs/), like the libnfs wheels do.
 before-all = "bash .github/scripts/build-libsmb2.sh"
@@ -72,6 +74,7 @@ repair-wheel-command = "LD_LIBRARY_PATH=/usr/local/lib auditwheel repair -w {des
 [[tool.cibuildwheel.overrides]]
 select = "cp38-*"
 manylinux-x86_64-image = "manylinux2014"
+manylinux-aarch64-image = "manylinux2014"
 
 [tool.cibuildwheel.windows]
 archs = ["AMD64"]
