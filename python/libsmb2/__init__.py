@@ -10,6 +10,9 @@ A Session is not thread safe: use one per thread.
 """
 import errno as _errno
 import io as _io
+import logging as _logging
+import sys as _sys
+import time as _time
 from collections import deque as _deque
 import struct as _struct
 from collections import namedtuple as _namedtuple
@@ -25,7 +28,38 @@ from .constants import *  # noqa: F401,F403  (re-exported for convenience)
 import socket as _socket  # noqa: F401  (importing it also starts Winsock on Windows, which libsmb2 needs)
 from ._libsmb2 import Session as _Session
 
-__all__ = ["Session", "Request", "SMBError", "NotifyOverflow", "CreateResult", "Change", "DirEntry", "SMBFile",
+logger = _logging.getLogger("libsmb2")
+logger.addHandler(_logging.NullHandler())   # library etiquette: silent unless the application configures logging
+
+_debug_handler = None
+
+
+def set_debug(enabled: bool = True) -> None:
+    """Convenience switch for quick debugging: send the "libsmb2" logger's DEBUG output to stderr.
+    Applications with their own logging setup should configure logging.getLogger("libsmb2") instead."""
+    global _debug_handler
+    if enabled and _debug_handler is None:
+        _debug_handler = _logging.StreamHandler()
+        _debug_handler.setFormatter(_logging.Formatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+        logger.addHandler(_debug_handler)
+    elif not enabled and _debug_handler is not None:
+        logger.removeHandler(_debug_handler)
+        _debug_handler = None
+    logger.setLevel(_logging.DEBUG if enabled else _logging.NOTSET)
+
+
+def _drain_native(session) -> None:
+    """Forward libsmb2's own diagnostic strings (they also fire for expected errors, hence DEBUG)."""
+    if logger.isEnabledFor(_logging.DEBUG):
+        try:
+            lines = session.take_log()
+        except Exception:
+            return
+        for line in lines:
+            if line.strip():
+                logger.debug("libsmb2: %s", line.strip())
+
+__all__ = ["set_debug", "Session", "Request", "SMBError", "NotifyOverflow", "CreateResult", "Change", "DirEntry", "SMBFile",
            "decode_directory_buffer", "filetime_from_unix", "unix_from_filetime", "constants", "createctx", "dirinfo"]
 
 
@@ -118,6 +152,8 @@ class Request:
         self._convert = convert
         self._result = None
         self._taken = False
+        self._name = _sys._getframe(1).f_code.co_name.replace("_async", "").lstrip("_")
+        self._t0 = _time.monotonic()
 
     @property
     def id(self) -> int:
@@ -144,6 +180,10 @@ class Request:
 
     def _finish(self, r: dict):
         """Turn a taken result dict into the value, or raise the matching SMBError."""
+        if logger.isEnabledFor(_logging.DEBUG):
+            logger.debug("%s #%d -> status 0x%08x in %.1f ms", self._name, self._id, r["status"] & 0xFFFFFFFF,
+                         (_time.monotonic() - self._t0) * 1000)
+            _drain_native(self._session)
         if r["status"] != 0:
             _raise(r)
         return self._convert(r)
@@ -169,6 +209,28 @@ class Session(_Session):
     def __exit__(self, *exc):
         self.disconnect()
         return False
+
+    def connect(self, server, share, user, password, domain="", signing=True, timeout=0):
+        # The password is deliberately never logged.
+        logger.info("connecting to //%s/%s as %s%s", server, share, (domain + "\\") if domain else "", user or "<anonymous>")
+        try:
+            super().connect(server, share, user, password, domain, signing, timeout)
+        except Exception as e:
+            logger.warning("connect to //%s/%s failed: %s", server, share, e)
+            _drain_native(self)
+            raise
+        logger.info("connected to //%s/%s", server, share)
+        _drain_native(self)
+
+    def disconnect(self):
+        if self.connected:
+            logger.info("disconnecting")
+        super().disconnect()
+        _drain_native(self)
+
+    def abort(self):
+        logger.warning("session aborted without logoff (handles stay open on the server until they time out)")
+        super().abort()
 
     # ------------------------------------------------------------------ create / close
     def create_async(self, path: str = "", *, desired_access: int = constants.FILE_READ_DATA | constants.FILE_READ_ATTRIBUTES,
