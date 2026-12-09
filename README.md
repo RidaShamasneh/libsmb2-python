@@ -34,6 +34,21 @@ source .venv/bin/activate
 
 Manual install: `pip install .` inside a virtualenv.
 
+## Logging
+
+The library logs through the standard `logging` module under the logger name `libsmb2`; it is silent unless you configure it.
+
+```python
+import logging, libsmb2
+logging.basicConfig(level=logging.INFO)           # connect / disconnect / abort
+logging.getLogger("libsmb2").setLevel(logging.DEBUG)   # + one line per request, and libsmb2's own error strings
+# or, for quick debugging: libsmb2.set_debug(True)
+```
+
+INFO covers connect/disconnect, DEBUG adds each request (`create #3 -> status 0x00000000 in 1.2 ms`) and the error strings
+libsmb2 itself reports (these also appear for expected errors such as a file not found). Passwords and file contents are
+never logged. Raw `printf` output inside upstream libsmb2 cannot be redirected without patching it.
+
 ## Quick start
 
 ```python

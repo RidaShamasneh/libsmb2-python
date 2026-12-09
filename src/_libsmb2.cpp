@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <mutex>
+#include <deque>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
@@ -58,6 +60,30 @@ static inline int poll_socket(PollFd* pfd, int timeout_ms) { return ::poll(pfd, 
     throw py::error_already_set();
 }
 
+// libsmb2's error callback carries no user pointer and may run with the GIL released inside
+// smb2_service(), so it never touches Python: messages are queued here and drained from Python.
+struct LogSink
+{
+    std::mutex mutex;
+    std::deque<std::string> lines;
+};
+static std::mutex g_sinks_mutex;
+static std::map<smb2_context*, std::shared_ptr<LogSink>> g_sinks;
+
+static void error_callback(smb2_context* ctx, const char* text)
+{
+    std::shared_ptr<LogSink> sink;
+    {
+        std::lock_guard<std::mutex> g(g_sinks_mutex);
+        auto it = g_sinks.find(ctx);
+        if (it == g_sinks.end()) return;
+        sink = it->second;
+    }
+    std::lock_guard<std::mutex> g(sink->mutex);
+    if (sink->lines.size() >= 1000) sink->lines.pop_front();
+    sink->lines.emplace_back(text ? text : "");
+}
+
 class Session
 {
 public:
@@ -68,6 +94,28 @@ public:
         {
             raise_oserror(ENOMEM, "smb2_init_context failed");
         }
+        m_sink = std::make_shared<LogSink>();
+        {
+            std::lock_guard<std::mutex> g(g_sinks_mutex);
+            g_sinks[m_smb2] = m_sink;
+        }
+        smb2_register_error_callback(m_smb2, error_callback);
+    }
+
+    // Native diagnostic messages queued since the last call (oldest first).
+    std::vector<std::string> take_log()
+    {
+        std::vector<std::string> out;
+        std::lock_guard<std::mutex> g(m_sink->mutex);
+        out.assign(m_sink->lines.begin(), m_sink->lines.end());
+        m_sink->lines.clear();
+        return out;
+    }
+
+    void forget_sink()
+    {
+        std::lock_guard<std::mutex> g(g_sinks_mutex);
+        g_sinks.erase(m_smb2);
     }
 
     ~Session()
@@ -81,6 +129,7 @@ public:
             // Pending requests are flushed with an error callback here, so
             // m_pending must still be alive: it is destroyed after this body.
             smb2_destroy_context(m_smb2);
+            forget_sink();
             m_smb2 = nullptr;
         }
     }
@@ -162,6 +211,7 @@ public:
         m_connected = false;
         // Outstanding requests are completed with an error by the destroy call (m_pending is still alive).
         smb2_destroy_context(m_smb2);
+        forget_sink();
         m_smb2 = nullptr;
     }
 
@@ -766,6 +816,7 @@ private:
     std::map<uint64_t, std::unique_ptr<Pending>> m_pending;
     uint64_t m_next_id = 1;
     std::atomic<bool> m_servicing{false};
+    std::shared_ptr<LogSink> m_sink;
     bool m_broken = false;
 
 
@@ -1238,6 +1289,7 @@ PYBIND11_MODULE(_libsmb2, m)
         .def("disconnect", &Session::disconnect)
         .def_property("client_guid", &Session::client_guid, &Session::set_client_guid)
         .def("abort", &Session::abort)
+        .def("take_log", &Session::take_log)
         .def_property_readonly("connected", &Session::connected)
         .def("read_file", &Session::read_file, py::arg("path"))
         .def("write_file", &Session::write_file, py::arg("path"), py::arg("data"), py::arg("truncate") = true)
