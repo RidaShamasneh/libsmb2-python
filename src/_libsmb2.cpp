@@ -47,10 +47,14 @@ static inline int poll_socket(PollFd* pfd, int timeout_ms) { return ::poll(pfd, 
 #endif
 
 // Raise OSError(errno, message). Python maps the errno to FileNotFoundError,
-// PermissionError, and so on.
+// PermissionError, and so on. The instance is built here and raised with its own type: with PyErr_SetObject(
+// PyExc_OSError, tuple) and another exception being handled (an except or finally block), CPython (before 3.12)
+// creates the instance for exception chaining but leaves OSError as the type, and pybind11 then fails with
+// "MISMATCH of original and normalized active exception types".
 [[noreturn]] static void raise_oserror(int err, const std::string& message)
 {
-    PyErr_SetObject(PyExc_OSError, py::make_tuple(err, message).ptr());
+    py::object exc = py::reinterpret_borrow<py::object>(PyExc_OSError)(err, message);
+    PyErr_SetObject(reinterpret_cast<PyObject*>(Py_TYPE(exc.ptr())), exc.ptr());
     throw py::error_already_set();
 }
 

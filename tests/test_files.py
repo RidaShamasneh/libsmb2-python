@@ -41,7 +41,8 @@ def name(smb):
 
 def test_large_roundtrip_is_pipelined_and_exact(smb, name):
     rnd = random.Random(1)
-    blob = rnd.randbytes(5 * 1024 * 1024 + 4321)
+    n = 5 * 1024 * 1024 + 4321
+    blob = rnd.getrandbits(8 * n).to_bytes(n, "little")   # Random.randbytes needs Python 3.9
     with smb.open(name, "wb") as f:
         assert f.write(blob) == len(blob)
     with smb.open(name, "rb") as f:
