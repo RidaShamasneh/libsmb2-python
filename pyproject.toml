@@ -62,6 +62,8 @@ test-command = "pytest {project}/tests -q"
 archs = ["x86_64"]
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
+# manylinux_2_28 has no i686 image; manylinux2014 is the newest one that does.
+manylinux-i686-image = "manylinux2014"
 # Build libsmb2 once per container as a shared library (libsmb2.so); the wheel links to it and
 # auditwheel copies it into the wheel (libsmb2.libs/), like the libnfs wheels do.
 before-all = "bash .github/scripts/build-libsmb2.sh"

@@ -5,7 +5,7 @@ name: release
 run-name: release to ${{ inputs.target == 'pypi' && 'PyPI' || 'TestPyPI' }}
 
 # Manual only: Actions -> release -> Run workflow, then pick the target (testpypi or pypi). Builds the
-# sdist, the Linux x86_64 and aarch64, Windows AMD64 and macOS arm64 wheels (CPython 3.8 - 3.15) and uploads them to the
+# sdist, the Linux x86_64, aarch64 and i686, Windows AMD64 and macOS arm64 wheels (CPython 3.8 - 3.15) and uploads them to the
 # chosen index. The Linux wheels bundle libsmb2 as a shared library (libsmb2.so, built by
 # .github/scripts/build-libsmb2.sh and copied in by auditwheel), like libnfs; the Windows and macOS wheels
 # link it statically.
@@ -18,8 +18,8 @@ run-name: release to ${{ inputs.target == 'pypi' && 'PyPI' || 'TestPyPI' }}
 # (7.0.0.post4 -> 7.0.0.post4.dev1 -> 7.0.0.post4.dev2 ...). The suffix is applied in each build job
 # only; nothing is committed back. target=pypi publishes the exact pyproject.toml version.
 #
-# Each platform (Linux x86_64, Linux aarch64, Windows AMD64, macOS arm64) can be switched off in the Run workflow dialog, and
-# each one takes the CPython versions to build as a space-separated list (linux_versions, linux_aarch64_versions, win_versions,
+# Each platform (Linux x86_64, Linux aarch64, Linux i686, Windows AMD64, macOS arm64) can be switched off in the Run workflow dialog, and
+# each one takes the CPython versions to build as a space-separated list (linux_versions, linux_aarch64_versions, linux_i686_versions, win_versions,
 # mac_versions; default: all of 3.8 - 3.15). The sdist is always built.
 on:
   workflow_dispatch:
@@ -43,6 +43,14 @@ on:
         default: true
       linux_aarch64_versions:
         description: "Linux aarch64: CPython versions, space separated"
+        type: string
+        default: "3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15"
+      linux_i686:
+        description: Build the Linux i686 (32-bit) wheels
+        type: boolean
+        default: true
+      linux_i686_versions:
+        description: "Linux i686: CPython versions, space separated"
         type: string
         default: "3.8 3.9 3.10 3.11 3.12 3.13 3.14 3.15"
       win:
@@ -285,6 +293,73 @@ jobs:
           path: wheelhouse/*.whl
           if-no-files-found: ignore
 
+  # Linux i686 (32-bit x86) wheels: same recipe as x86_64 (shared libsmb2.so bundled by auditwheel), built in the
+  # manylinux2014 i686 image (there is no newer i686 image) on the x86_64 runner. Takes its CPython versions from
+  # linux_i686_versions. Best effort, like the Windows and macOS wheels.
+  wheels-i686:
+    name: Build wheels (i686)
+    needs: version
+    if: inputs.linux_i686
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set the version
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          sed -E -i 's/^version = ".*"/version = "'"$VERSION"'"/' pyproject.toml
+          grep -n '^version' pyproject.toml
+
+      - name: Select the wheels to build
+        id: sel
+        env:
+          INPUTS: ${{ toJSON(inputs) }}
+        run: python .github/scripts/select-wheels.py linux_i686
+
+      # pybind11 3.1 supports Python 3.9 - 3.15; 3.0.x is the last line that still supports 3.8.
+      - name: Use pybind11 3.1.0
+        if: steps.sel.outputs.modern != ''
+        run: |
+          git -C third_party/pybind11 fetch --depth 1 origin tag v3.1.0
+          git -C third_party/pybind11 checkout v3.1.0
+
+      - name: Build the wheels (Python 3.9 and later)
+        if: steps.sel.outputs.modern != ''
+        uses: pypa/cibuildwheel@v4.3.5
+        env:
+          # Everything else (shared libsmb2, auditwheel, tests) is configured in pyproject.toml.
+          CIBW_BUILD: ${{ steps.sel.outputs.modern }}
+          CIBW_ARCHS_LINUX: i686
+
+      - uses: actions/setup-python@v5
+        if: steps.sel.outputs.legacy != ''
+        with:
+          python-version: '3.11'
+
+      # cibuildwheel 4 dropped Python 3.8; 3.2.1 still builds it. It needs pybind11 3.0.x.
+      - name: Use pybind11 3.0.1 for Python 3.8
+        if: steps.sel.outputs.legacy != ''
+        run: |
+          git -C third_party/pybind11 fetch --depth 1 origin tag v3.0.1
+          git -C third_party/pybind11 checkout v3.0.1
+
+      - name: Build the wheels (Python 3.8)
+        if: steps.sel.outputs.legacy != ''
+        uses: pypa/cibuildwheel@v3.2.1
+        env:
+          CIBW_BUILD: cp38-*
+          CIBW_ARCHS_LINUX: i686
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-i686
+          path: wheelhouse/*.whl
+          if-no-files-found: ignore
+
   # Windows wheels: libsmb2 is linked statically into the module (default build), so no DLL is bundled.
   # Best effort: a failure here does not block the Linux wheels or the upload.
   wheels-windows:
@@ -412,8 +487,8 @@ jobs:
 
   publish-testpypi:
     name: Publish to TestPyPI v${{ needs.version.outputs.version }}
-    if: ${{ !cancelled() && inputs.target == 'testpypi' && needs.build.result == 'success' && contains('success skipped', needs.wheels.result) && contains('success skipped', needs['wheels-aarch64'].result) && contains('success skipped', needs['wheels-windows'].result) && contains('success skipped', needs['wheels-macos'].result) }}
-    needs: [version, build, wheels, wheels-aarch64, wheels-windows, wheels-macos]
+    if: ${{ !cancelled() && inputs.target == 'testpypi' && needs.build.result == 'success' && contains('success skipped', needs.wheels.result) && contains('success skipped', needs['wheels-aarch64'].result) && contains('success skipped', needs['wheels-i686'].result) && contains('success skipped', needs['wheels-windows'].result) && contains('success skipped', needs['wheels-macos'].result) }}
+    needs: [version, build, wheels, wheels-aarch64, wheels-i686, wheels-windows, wheels-macos]
     runs-on: ubuntu-24.04
     environment:
       name: testpypi
@@ -436,8 +511,8 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI v${{ needs.version.outputs.version }}
-    if: ${{ !cancelled() && inputs.target == 'pypi' && needs.build.result == 'success' && contains('success skipped', needs.wheels.result) && contains('success skipped', needs['wheels-aarch64'].result) && contains('success skipped', needs['wheels-windows'].result) && contains('success skipped', needs['wheels-macos'].result) }}
-    needs: [version, build, wheels, wheels-aarch64, wheels-windows, wheels-macos]
+    if: ${{ !cancelled() && inputs.target == 'pypi' && needs.build.result == 'success' && contains('success skipped', needs.wheels.result) && contains('success skipped', needs['wheels-aarch64'].result) && contains('success skipped', needs['wheels-i686'].result) && contains('success skipped', needs['wheels-windows'].result) && contains('success skipped', needs['wheels-macos'].result) }}
+    needs: [version, build, wheels, wheels-aarch64, wheels-i686, wheels-windows, wheels-macos]
     runs-on: ubuntu-24.04
     environment:
       name: pypi

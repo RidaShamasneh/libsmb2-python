@@ -1,6 +1,6 @@
 """Turn the release workflow's per-version toggles into cibuildwheel CIBW_BUILD selectors.
 
-Usage: select-wheels.py <linux|linux_aarch64|win|mac>   (the workflow inputs arrive as JSON in $INPUTS)
+Usage: select-wheels.py <linux|linux_aarch64|linux_i686|win|mac>   (the workflow inputs arrive as JSON in $INPUTS)
 
 Writes two step outputs: `modern` (CPython 3.9+, built with cibuildwheel 4 and pybind11 3.1) and
 `legacy` (CPython 3.8, built with cibuildwheel 3.2.1 and pybind11 3.0). Either is empty when nothing is

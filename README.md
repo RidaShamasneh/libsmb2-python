@@ -15,7 +15,7 @@ Platform: Linux, macOS and other POSIX systems (the service loop uses `poll(2)`)
 
 ## Install
 
-Prebuilt wheels are published for Linux x86_64 and aarch64, Windows AMD64 and macOS arm64 (Apple silicon), CPython 3.8 to
+Prebuilt wheels are published for Linux x86_64, i686 and aarch64, Windows AMD64 and macOS arm64 (Apple silicon), CPython 3.8 to
 3.15: `pip install libsmb2`. Elsewhere pip builds from the source distribution, which needs the tools below.
 
 Building from source:
