@@ -18,6 +18,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <cstring>
 #include <map>
 #include <iterator>
@@ -538,6 +539,49 @@ public:
         return enqueue(std::move(p), pdu);
     }
 
+    // ---- Security descriptors: QUERY_INFO / SET_INFO with SMB2_0_INFO_SECURITY --------------
+    // libsmb2 decodes a queried descriptor into struct smb2_security_descriptor (owner, group and DACL;
+    // the struct has no SACL) and encodes SET_INFO from that struct. Its byte-level codec is private and
+    // not exported from a shared libsmb2, so the descriptor crosses to Python as tuples of the fields:
+    //   descriptor = (control, owner_sid | None, group_sid | None, dacl | None)
+    //   sid        = (revision, authority: 6 bytes, [sub_authority, ...])
+    //   dacl       = (revision, [ace, ...])
+    //   ace        = (type, flags, mask, sid | None, object_flags, object_type, inherited_object_type,
+    //                 application_data, raw)
+    // additional_information is the SecurityInformation mask (OWNER/GROUP/DACL_SECURITY_INFORMATION).
+
+    uint64_t submit_query_security(const py::bytes& file_id, uint32_t additional_information, uint32_t output_len)
+    {
+        require_idle_connected();
+        auto p = make_pending(KIND_QUERY_SECURITY);
+        smb2_query_info_request req{};
+        req.info_type = SMB2_0_INFO_SECURITY;
+        req.file_info_class = 0;
+        req.additional_information = additional_information;
+        req.output_buffer_length = output_len;
+        copy_file_id(file_id, req.file_id);
+        smb2_pdu* pdu = smb2_cmd_query_info_async(m_smb2, &req, &Session::on_done, p.get());
+        return enqueue(std::move(p), pdu);
+    }
+
+    uint64_t submit_set_security(const py::bytes& file_id, uint32_t additional_information, const py::tuple& descriptor)
+    {
+        require_idle_connected();
+        // smb2_cmd_set_info_async() encodes the descriptor into the PDU before it returns, so the struct
+        // and everything it points to only has to outlive that call: local storage is enough.
+        SdStorage storage;
+        smb2_security_descriptor sd = build_sd(descriptor, storage);
+        auto p = make_pending(KIND_SET_INFO);
+        smb2_set_info_request req{};
+        req.info_type = SMB2_0_INFO_SECURITY;
+        req.file_info_class = 0;
+        req.additional_information = additional_information;
+        req.input_data = &sd;
+        copy_file_id(file_id, req.file_id);
+        smb2_pdu* pdu = smb2_cmd_set_info_async(m_smb2, &req, &Session::on_done, p.get());
+        return enqueue(std::move(p), pdu);
+    }
+
     uint64_t submit_query_dir(const py::bytes& file_id, uint8_t info_class, uint8_t flags, const std::string& pattern,
                               uint32_t output_len, uint32_t file_index)
     {
@@ -708,7 +752,8 @@ public:
 
         py::dict d;
         static const char* names[] = {"create", "close", "notify", "ioctl", "lock", "echo", "cancel",
-                                      "query_info", "set_info", "query_directory", "read", "write", "flush"};
+                                      "query_info", "set_info", "query_directory", "read", "write", "flush",
+                                      "query_security"};
         d["kind"] = names[p->kind];
         d["status"] = p->status;   // NT status, 0 = success
         d["errno"] = p->status ? nterror_to_errno(p->status) : 0;
@@ -760,6 +805,9 @@ public:
         case KIND_QUERY_DIR:
             d["buffer"] = py::bytes(p->blob);
             break;
+        case KIND_QUERY_SECURITY:
+            d["descriptor"] = p->sd ? sd_to_py(*p->sd) : py::object(py::none());
+            break;
         case KIND_READ:
             d["data"] = py::bytes(p->keep.data(), p->count);
             break;
@@ -792,7 +840,236 @@ private:
     int m_timeout = 0;          // last timeout set, carried to a renewed context
 
     enum Kind { KIND_CREATE, KIND_CLOSE, KIND_NOTIFY, KIND_IOCTL, KIND_LOCK, KIND_ECHO, KIND_CANCEL,
-                KIND_QUERY_INFO, KIND_SET_INFO, KIND_QUERY_DIR, KIND_READ, KIND_WRITE, KIND_FLUSH };
+                KIND_QUERY_INFO, KIND_SET_INFO, KIND_QUERY_DIR, KIND_READ, KIND_WRITE, KIND_FLUSH,
+                KIND_QUERY_SECURITY };
+
+    // A queried security descriptor, copied out of libsmb2's reply inside on_done (no Python there).
+    struct SidRec
+    {
+        uint8_t revision = 1;
+        std::string authority;
+        std::vector<uint32_t> sub_auth;
+    };
+    struct AceRec
+    {
+        uint8_t type = 0, flags = 0;
+        uint32_t mask = 0, object_flags = 0;
+        bool has_sid = false;
+        SidRec sid;
+        std::string object_type, inherited_object_type, application_data, raw;
+    };
+    struct SdRec
+    {
+        uint16_t control = 0;
+        bool has_owner = false, has_group = false, has_dacl = false;
+        SidRec owner, group;
+        uint8_t dacl_revision = 0;
+        std::vector<AceRec> aces;
+    };
+
+    // Backing storage for a struct smb2_security_descriptor built from Python for SET_INFO.
+    struct SdStorage
+    {
+        std::deque<std::vector<uint32_t>> sids;   // smb2_sid ends in a flexible array; uint32_t keeps it aligned
+        std::vector<smb2_ace> aces;
+        std::deque<std::string> blobs;           // deque: pointers into earlier strings stay valid
+        smb2_acl acl{};
+    };
+
+    static SidRec copy_sid(const smb2_sid* s)
+    {
+        SidRec r;
+        r.revision = s->revision;
+        r.authority.assign(reinterpret_cast<const char*>(s->id_auth), SID_ID_AUTH_LEN);
+        r.sub_auth.assign(s->sub_auth, s->sub_auth + s->sub_auth_count);
+        return r;
+    }
+
+    static std::unique_ptr<SdRec> copy_sd(const smb2_security_descriptor* sd)
+    {
+        auto r = std::make_unique<SdRec>();
+        r->control = sd->control;
+        if (sd->owner)
+        {
+            r->has_owner = true;
+            r->owner = copy_sid(sd->owner);
+        }
+        if (sd->group)
+        {
+            r->has_group = true;
+            r->group = copy_sid(sd->group);
+        }
+        if (sd->dacl)
+        {
+            r->has_dacl = true;
+            r->dacl_revision = sd->dacl->revision;
+            for (const smb2_ace* a = sd->dacl->aces; a; a = a->next)
+            {
+                AceRec ace;
+                ace.type = a->ace_type;
+                ace.flags = a->ace_flags;
+                ace.mask = a->mask;
+                ace.object_flags = a->flags;
+                if (a->sid)
+                {
+                    ace.has_sid = true;
+                    ace.sid = copy_sid(a->sid);
+                }
+                ace.object_type.assign(reinterpret_cast<const char*>(a->object_type), SMB2_OBJECT_TYPE_SIZE);
+                ace.inherited_object_type.assign(reinterpret_cast<const char*>(a->inherited_object_type),
+                                                 SMB2_OBJECT_TYPE_SIZE);
+                if (a->ad_data && a->ad_len)
+                {
+                    ace.application_data.assign(a->ad_data, a->ad_len);
+                }
+                if (a->raw_data && a->raw_len)
+                {
+                    ace.raw.assign(a->raw_data, a->raw_len);
+                }
+                r->aces.push_back(std::move(ace));
+            }
+        }
+        return r;
+    }
+
+    static py::object sid_to_py(const SidRec& s)
+    {
+        py::list subs;
+        for (uint32_t v : s.sub_auth)
+        {
+            subs.append(v);
+        }
+        return py::make_tuple(s.revision, py::bytes(s.authority), subs);
+    }
+
+    static py::object sd_to_py(const SdRec& r)
+    {
+        py::object dacl = py::none();
+        if (r.has_dacl)
+        {
+            py::list aces;
+            for (const AceRec& a : r.aces)
+            {
+                aces.append(py::make_tuple(a.type, a.flags, a.mask, a.has_sid ? sid_to_py(a.sid) : py::object(py::none()),
+                                           a.object_flags, py::bytes(a.object_type), py::bytes(a.inherited_object_type),
+                                           py::bytes(a.application_data), py::bytes(a.raw)));
+            }
+            dacl = py::make_tuple(r.dacl_revision, aces);
+        }
+        return py::make_tuple(r.control, r.has_owner ? sid_to_py(r.owner) : py::object(py::none()),
+                              r.has_group ? sid_to_py(r.group) : py::object(py::none()), dacl);
+    }
+
+    static smb2_sid* build_sid(const py::handle& h, SdStorage& st)
+    {
+        py::tuple t = h.cast<py::tuple>();
+        if (t.size() != 3)
+        {
+            throw py::value_error("a SID is (revision, authority, sub_authorities)");
+        }
+        const std::string authority = t[1].cast<std::string>();
+        const std::vector<uint32_t> subs = t[2].cast<std::vector<uint32_t>>();
+        if (authority.size() != SID_ID_AUTH_LEN)
+        {
+            throw py::value_error("SID authority must be 6 bytes");
+        }
+        if (subs.size() > 15)
+        {
+            throw py::value_error("a SID has at most 15 sub-authorities");
+        }
+        const size_t size = offsetof(smb2_sid, sub_auth) + subs.size() * sizeof(uint32_t);
+        st.sids.emplace_back((size + sizeof(uint32_t) - 1) / sizeof(uint32_t), 0u);
+        auto* sid = reinterpret_cast<smb2_sid*>(st.sids.back().data());
+        sid->revision = t[0].cast<uint8_t>();
+        sid->sub_auth_count = static_cast<uint8_t>(subs.size());
+        std::memcpy(sid->id_auth, authority.data(), SID_ID_AUTH_LEN);
+        for (size_t i = 0; i < subs.size(); ++i)
+        {
+            sid->sub_auth[i] = subs[i];
+        }
+        return sid;
+    }
+
+    static void copy_guid(const py::handle& h, uint8_t* out)
+    {
+        const std::string g = h.cast<std::string>();
+        if (!g.empty())
+        {
+            if (g.size() != SMB2_OBJECT_TYPE_SIZE)
+            {
+                throw py::value_error("ACE object types must be 16 bytes");
+            }
+            std::memcpy(out, g.data(), SMB2_OBJECT_TYPE_SIZE);
+        }
+    }
+
+    static char* keep_blob(const py::handle& h, SdStorage& st, size_t& len)
+    {
+        st.blobs.push_back(h.cast<std::string>());
+        len = st.blobs.back().size();
+        return len ? &st.blobs.back()[0] : nullptr;
+    }
+
+    static smb2_security_descriptor build_sd(const py::tuple& t, SdStorage& st)
+    {
+        if (t.size() != 4)
+        {
+            throw py::value_error("a descriptor is (control, owner, group, dacl)");
+        }
+        smb2_security_descriptor sd{};
+        sd.revision = 1;
+        sd.control = t[0].cast<uint16_t>();
+        if (!t[1].is_none())
+        {
+            sd.owner = build_sid(t[1], st);
+        }
+        if (!t[2].is_none())
+        {
+            sd.group = build_sid(t[2], st);
+        }
+        if (!t[3].is_none())
+        {
+            py::tuple dacl = t[3].cast<py::tuple>();
+            if (dacl.size() != 2)
+            {
+                throw py::value_error("a DACL is (revision, aces)");
+            }
+            py::list aces = dacl[1].cast<py::list>();
+            if (aces.size() > 0xffff)
+            {
+                throw py::value_error("an ACL holds at most 65535 ACEs");
+            }
+            st.aces.assign(aces.size(), smb2_ace{});    // sized once: the next pointers below stay valid
+            for (size_t i = 0; i < aces.size(); ++i)
+            {
+                py::tuple a = aces[i].cast<py::tuple>();
+                if (a.size() != 9)
+                {
+                    throw py::value_error("an ACE is (type, flags, mask, sid, object_flags, object_type, "
+                                          "inherited_object_type, application_data, raw)");
+                }
+                smb2_ace& ace = st.aces[i];
+                ace.ace_type = a[0].cast<uint8_t>();
+                ace.ace_flags = a[1].cast<uint8_t>();
+                ace.mask = a[2].cast<uint32_t>();
+                if (!a[3].is_none())
+                {
+                    ace.sid = build_sid(a[3], st);
+                }
+                ace.flags = a[4].cast<uint32_t>();
+                copy_guid(a[5], ace.object_type);
+                copy_guid(a[6], ace.inherited_object_type);
+                ace.ad_data = keep_blob(a[7], st, ace.ad_len);
+                ace.raw_data = keep_blob(a[8], st, ace.raw_len);
+                ace.next = i + 1 < aces.size() ? &st.aces[i + 1] : nullptr;
+            }
+            st.acl.revision = dacl[0].cast<uint8_t>();
+            st.acl.ace_count = static_cast<uint16_t>(aces.size());
+            st.acl.aces = aces.size() ? &st.aces[0] : nullptr;
+            sd.dacl = &st.acl;
+        }
+        return sd;
+    }
 
     struct Pending
     {
@@ -819,6 +1096,8 @@ private:
         std::vector<std::pair<std::string, std::string>> text_fields;
         // read / write
         uint32_t count = 0;
+        // query_security
+        std::unique_ptr<SdRec> sd;
     };
 
     std::map<uint64_t, std::unique_ptr<Pending>> m_pending;
@@ -1076,6 +1355,18 @@ private:
             case KIND_WRITE:
                 p->count = static_cast<smb2_write_reply*>(command_data)->count;
                 break;
+            case KIND_QUERY_SECURITY:
+            {
+                // The raw API hands the decoded descriptor to the callback, which must free it.
+                auto* r = static_cast<smb2_query_info_reply*>(command_data);
+                if (r->output_buffer)
+                {
+                    p->sd = copy_sd(static_cast<const smb2_security_descriptor*>(r->output_buffer));
+                    smb2_free_data(smb2, r->output_buffer);
+                    r->output_buffer = nullptr;
+                }
+                break;
+            }
             case KIND_QUERY_DIR:
             {
                 auto* r = static_cast<smb2_query_directory_reply*>(command_data);
@@ -1325,6 +1616,10 @@ PYBIND11_MODULE(_libsmb2, m)
              py::arg("delete_on_close"))
         .def("submit_set_name", &Session::submit_set_name, py::arg("file_id"), py::arg("new_name"),
              py::arg("replace_if_exists"), py::arg("link"))
+        .def("submit_query_security", &Session::submit_query_security, py::arg("file_id"),
+             py::arg("additional_information"), py::arg("output_len"))
+        .def("submit_set_security", &Session::submit_set_security, py::arg("file_id"),
+             py::arg("additional_information"), py::arg("descriptor"))
         .def("submit_query_dir", &Session::submit_query_dir, py::arg("file_id"), py::arg("info_class"),
              py::arg("flags"), py::arg("pattern"), py::arg("output_len"), py::arg("file_index"))
         .def("submit_read", &Session::submit_read, py::arg("file_id"), py::arg("offset"), py::arg("length"))

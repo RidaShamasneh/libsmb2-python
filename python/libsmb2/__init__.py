@@ -19,14 +19,17 @@ from . import constants
 from . import createctx
 from . import dirinfo
 from . import files
+from . import security_descriptor
 from .files import SMBFile
 from .dirinfo import DirEntry, decode_directory_buffer
+from .security_descriptor import Ace, SecurityDescriptor
 from .constants import *  # noqa: F401,F403  (re-exported for convenience)
 import socket as _socket  # noqa: F401  (importing it also starts Winsock on Windows, which libsmb2 needs)
 from ._libsmb2 import Session as _Session
 
 __all__ = ["Session", "Request", "SMBError", "NotifyOverflow", "CreateResult", "Change", "DirEntry", "SMBFile",
-           "decode_directory_buffer", "filetime_from_unix", "unix_from_filetime", "constants", "createctx", "dirinfo"]
+           "Ace", "SecurityDescriptor", "decode_directory_buffer", "filetime_from_unix", "unix_from_filetime",
+           "constants", "createctx", "dirinfo", "security_descriptor"]
 
 
 class SMBError(OSError):
@@ -353,6 +356,35 @@ class Session(_Session):
                     timeout: Optional[float] = None) -> None:
         """Create a hard link to the open file. Not every server or filesystem supports this."""
         self.link_handle_async(file_id, new_path, replace=replace).result(timeout)
+
+    # ------------------------------------------------------------------ security descriptors
+    def query_security_async(self, file_id: bytes,
+                             security_information: int = security_descriptor.QUERYABLE, *,
+                             output_len: int = 65536) -> Request:
+        """Queue QUERY_INFO for the security descriptor. security_information combines
+        OWNER_, GROUP_ and DACL_SECURITY_INFORMATION (default: all three); anything else raises ValueError."""
+        info = security_descriptor.check_security_information(security_information)
+        rid = self.submit_query_security(file_id, info, output_len)
+        return Request(self, rid, lambda r: security_descriptor.from_native(r["descriptor"]))
+
+    def query_security(self, file_id: bytes, security_information: int = security_descriptor.QUERYABLE, *,
+                       output_len: int = 65536, timeout: Optional[float] = None) -> SecurityDescriptor:
+        """Blocking query of the owner, group and/or DACL. The handle needs READ_CONTROL."""
+        return self.query_security_async(file_id, security_information, output_len=output_len).result(timeout)
+
+    def set_security_async(self, file_id: bytes, security_information: int,
+                           descriptor: SecurityDescriptor) -> Request:
+        """Queue SET_INFO of the parts of `descriptor` named in security_information. The descriptor is
+        validated first (ValueError / TypeError); see libsmb2.security_descriptor."""
+        native = security_descriptor.to_native(descriptor, security_information)
+        rid = self.submit_set_security(file_id, security_information, native)
+        return Request(self, rid, lambda r: None)
+
+    def set_security(self, file_id: bytes, security_information: int, descriptor: SecurityDescriptor, *,
+                     timeout: Optional[float] = None) -> None:
+        """Blocking set of the owner, group and/or DACL. Setting the DACL needs WRITE_DAC on the handle,
+        the owner or group WRITE_OWNER."""
+        self.set_security_async(file_id, security_information, descriptor).result(timeout)
 
     # ------------------------------------------------------------------ query directory
     def query_directory_async(self, file_id: bytes, pattern: str = "*", *,

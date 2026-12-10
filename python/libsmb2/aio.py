@@ -411,6 +411,7 @@ def _make(name: str):
 
 # One awaitable per single-request operation that Session exposes as <name>_async.
 for _name in ("create", "close", "ioctl", "lock", "unlock", "echo", "query_info", "set_times", "set_end_of_file",
-              "set_delete_on_close", "rename_handle", "link_handle", "read", "write", "flush"):
+              "set_delete_on_close", "rename_handle", "link_handle", "read", "write", "flush", "query_security",
+              "set_security"):
     setattr(AsyncSession, _name, _make(_name))
 del _name

@@ -7,7 +7,8 @@ upstream release (v7.0.0) and linked statically, so the wheel has no separate `l
 * **File helpers**: `read_file`, `write_file`, `stat`, `listdir`, `mkdir`, `rmdir`, `unlink`, `rename`.
 * **Raw requests**: `create` (with create contexts), `close`, `notify` (change notify), `ioctl`, `lock`,
   `echo`, `query_info` / `query_fs_info`, `set_times`, `set_end_of_file`, `set_delete_on_close`,
-  `rename_handle`, `link_handle` and `query_directory`, each blocking or as a cancellable `Request`.
+  `rename_handle`, `link_handle`, `query_directory` and `query_security` / `set_security`, each blocking or
+  as a cancellable `Request`.
 * **Create contexts**: leases, durable handles, maximal access, query-on-disk-id and more, encoded and
   decoded in `libsmb2.createctx`.
 
@@ -123,6 +124,29 @@ NETWORK_OPEN, and filesystem VOLUME, SIZE, DEVICE, ATTRIBUTE and FULL_SIZE. Anyt
 `set_*` covers basic info (times and attributes), end of file, delete-on-close, rename and hard link.
 Times in results are raw FILETIME values; convert with `unix_from_filetime`.
 
+### Security descriptors
+
+`query_security` returns the owner, group and DACL of an open handle as a `SecurityDescriptor`, and
+`set_security` writes them back. A mask chooses the parts: `OWNER_SECURITY_INFORMATION`,
+`GROUP_SECURITY_INFORMATION` and `DACL_SECURITY_INFORMATION` (the query default is all three).
+
+```python
+from libsmb2 import Ace, Session, constants as C
+
+h = s.create("report.txt", desired_access=C.READ_CONTROL | C.WRITE_DAC)
+sd = s.query_security(h.file_id)                  # owner, group and DACL
+print(sd.owner, sd.group)                         # SID strings, e.g. 'S-1-5-21-...-1000'
+for ace in sd.dacl:
+    print(ace.type, hex(ace.mask), ace.sid)       # ACCESS_ALLOWED_ACE_TYPE, FILE_GENERIC_READ, ...
+
+sd.dacl.append(Ace(C.ACCESS_ALLOWED_ACE_TYPE, 0, C.FILE_GENERIC_READ, "S-1-1-0"))   # Everyone: read
+s.set_security(h.file_id, C.DACL_SECURITY_INFORMATION, sd)
+s.close(h.file_id)
+```
+
+The supported mask flags are `OWNER_SECURITY_INFORMATION`, `GROUP_SECURITY_INFORMATION`, and `DACL_SECURITY_INFORMATION`. The binding validates the mask and descriptor before sending the request.
+`dacl=None` represents a missing or NULL DACL. Setting a NULL DACL is rejected. An empty list is accepted and represents a DACL with no ACEs. Use care when replacing a DACL with an empty list.
+
 ### File objects
 
 `Session.open()` returns a normal Python file object (`io.RawIOBase`, wrapped in `Buffered*` or
@@ -216,11 +240,11 @@ python utils/smb-cp.py smb://a/share/f smb://b/backup/f         # share to share
 ## Tests
 
 ```bash
-pytest tests/test_createctx.py                     # offline: no server needed
+pytest tests/test_createctx.py tests/test_security_descriptors.py   # offline parts: no server needed
 SMB_SERVER=<host> SMB_SHARE=<share> SMB_USER=<user> SMB_PASSWORD=<password> pytest
 ```
 
-`tests/test_basic.py`, `test_async.py`, `test_files.py` and `test_aio.py` are live tests: they skip unless `SMB_SERVER` is set, and also skip when the server cannot be reached.
+`tests/test_basic.py`, `test_async.py`, `test_files.py`, `test_aio.py` and the live part of `test_security_descriptors.py` are live tests: they skip unless `SMB_SERVER` is set, and also skip when the server cannot be reached.
 The `live-tests` GitHub workflow runs them all against a Samba server on the CI runner.
 A few tests also skip when the server lacks a feature (leases, resume keys, resiliency).
 
