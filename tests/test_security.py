@@ -36,6 +36,26 @@ def test_signing_spellings(signing, expected):
     assert s.signing_policy == expected
 
 
+def test_reconnect_keeps_guid_and_timeout_after_failed_attempt():
+    s = libsmb2.Session()
+    guid = bytes(range(16))
+    s.client_guid = guid
+    s.set_timeout(1)
+    for enc in ("off", "auto", "required"):
+        with pytest.raises(Exception):
+            s.connect("203.0.113.1", "share", "u", "p", encryption=enc)    # unreachable: fails after ~1 s
+        assert s.client_guid == guid
+        assert s.encryption_policy == enc
+
+
+def test_repeated_failed_attempts_leave_session_usable():
+    s = libsmb2.Session()
+    for _ in range(2):
+        with pytest.raises(Exception):
+            s.connect("203.0.113.1", "share", "u", "p", timeout=1)
+    assert not s.connected
+
+
 needs_server = pytest.mark.skipif(not os.environ.get("SMB_SERVER"), reason="SMB_SERVER not set")
 
 
@@ -67,3 +87,28 @@ def test_live_required_modes_either_work_or_fail_cleanly():
         except (libsmb2.SMBError, OSError):
             continue
         s.disconnect()
+
+
+@pytest.mark.skipif(not (os.environ.get("SMB_SERVER") and os.environ.get("SMB_ENCRYPTED_SHARE")),
+                    reason="SMB_SERVER and SMB_ENCRYPTED_SHARE (a share that requires encryption) not set")
+def test_live_reconnect_with_auto_resets_encryption():
+    def connect(s, encryption):
+        s.connect(os.environ["SMB_SERVER"], os.environ["SMB_ENCRYPTED_SHARE"], os.environ.get("SMB_USER", ""),
+                  os.environ.get("SMB_PASSWORD", ""), timeout=10, encryption=encryption)
+
+    fresh = libsmb2.Session()
+    connect(fresh, "auto")                 # a fresh session with "auto" works on this share
+    fresh.disconnect()
+
+    s = libsmb2.Session()
+    try:
+        connect(s, "off")
+    except (libsmb2.SMBError, OSError):
+        pass                               # expected: the share requires encryption
+    else:
+        s.disconnect()
+        pytest.skip("SMB_ENCRYPTED_SHARE accepted an unencrypted connection; it doesn't require encryption")
+
+    connect(s, "auto")                     # used to fail: "off" stayed in effect on the reused context
+    assert s.encryption_policy == "auto"
+    s.disconnect()

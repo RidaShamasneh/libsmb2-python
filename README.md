@@ -47,6 +47,9 @@ s.connect(server, share, user, password,
 - `s.signing_policy` and `s.encryption_policy` return what was requested. libsmb2 has no public call to read back whether
   signing or encryption ended up active, so these report the requested policy rather than the negotiated state;
   `s.dialect()` shows the negotiated SMB version.
+- `connect()` can be called again on the same `Session` (after `disconnect()` or a failed attempt). Each new attempt
+  starts from a fresh libsmb2 context, so settings from an earlier attempt never carry over, for example an
+  `encryption="off"` that was rejected. The client GUID and the timeout are kept.
 
 ## Quick start
 

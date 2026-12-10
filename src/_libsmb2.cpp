@@ -92,16 +92,26 @@ public:
                  const std::string& password, const std::string& domain, int signing, int encryption, int timeout)
     {
         require_context();
+        // signing: 0 = off, 1 = enabled (used if the server asks), 2 = required (fail rather than go unsigned)
+        if (signing < 0 || signing > 2 || encryption < 0 || encryption > 2)
+        {
+            throw std::invalid_argument("signing and encryption must be 0, 1 or 2");
+        }
+        if (m_connected)
+        {
+            throw std::runtime_error("already connected; call disconnect() first");
+        }
+        // libsmb2 has no call to put the encryption setting back to its default, and a failed attempt can leave
+        // the context half-connected. So every attempt after the first starts from a fresh context.
+        if (m_attempted)
+        {
+            renew_context();
+        }
         smb2_set_user(m_smb2, user.c_str());
         smb2_set_password(m_smb2, password.c_str());
         if (!domain.empty())
         {
             smb2_set_domain(m_smb2, domain.c_str());
-        }
-        // signing: 0 = off, 1 = enabled (used if the server asks), 2 = required (fail rather than go unsigned)
-        if (signing < 0 || signing > 2 || encryption < 0 || encryption > 2)
-        {
-            throw std::invalid_argument("signing and encryption must be 0, 1 or 2");
         }
         smb2_set_security_mode(m_smb2, signing == 2 ? (SMB2_NEGOTIATE_SIGNING_ENABLED | SMB2_NEGOTIATE_SIGNING_REQUIRED)
                                                     : (signing == 1 ? SMB2_NEGOTIATE_SIGNING_ENABLED : 0));
@@ -119,7 +129,9 @@ public:
         if (timeout > 0)
         {
             smb2_set_timeout(m_smb2, timeout);
+            m_timeout = timeout;
         }
+        m_attempted = true;
         int rc;
         {
             py::gil_scoped_release nogil;   // blocking network call
@@ -127,6 +139,32 @@ public:
         }
         check(rc);
         m_connected = true;
+    }
+
+    // Replace the libsmb2 context with a new one, carrying over the settings that must survive a reconnect:
+    // the client GUID (needed to reclaim durable handles) and the timeout. Anything else is set again by connect().
+    void renew_context()
+    {
+        if (m_servicing)
+        {
+            throw std::runtime_error("session is being serviced by another thread; use one thread per Session");
+        }
+        smb2_context* fresh = smb2_init_context();
+        if (!fresh)
+        {
+            raise_oserror(ENOMEM, "smb2_init_context failed");
+        }
+        uint8_t guid[SMB2_GUID_SIZE];
+        std::memcpy(guid, smb2_get_client_guid(m_smb2), SMB2_GUID_SIZE);
+        smb2_set_client_guid(fresh, guid);
+        if (m_timeout > 0)
+        {
+            smb2_set_timeout(fresh, m_timeout);
+        }
+        // Requests still pending on the old context are completed with an error by the destroy call
+        // (m_pending is still alive).
+        smb2_destroy_context(m_smb2);
+        m_smb2 = fresh;
     }
 
     void disconnect()
@@ -738,6 +776,7 @@ public:
     {
         require_context();
         smb2_set_timeout(m_smb2, seconds);
+        m_timeout = seconds;
     }
 
     int fileno() const
@@ -749,6 +788,8 @@ public:
 private:
     smb2_context* m_smb2 = nullptr;
     bool m_connected = false;
+    bool m_attempted = false;   // connect() has already been tried on the current context
+    int m_timeout = 0;          // last timeout set, carried to a renewed context
 
     enum Kind { KIND_CREATE, KIND_CLOSE, KIND_NOTIFY, KIND_IOCTL, KIND_LOCK, KIND_ECHO, KIND_CANCEL,
                 KIND_QUERY_INFO, KIND_SET_INFO, KIND_QUERY_DIR, KIND_READ, KIND_WRITE, KIND_FLUSH };
