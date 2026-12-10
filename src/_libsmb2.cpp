@@ -89,7 +89,7 @@ public:
     Session& operator=(const Session&) = delete;
 
     void connect(const std::string& server, const std::string& share, const std::string& user,
-                 const std::string& password, const std::string& domain, bool signing, int timeout)
+                 const std::string& password, const std::string& domain, int signing, int encryption, int timeout)
     {
         require_context();
         smb2_set_user(m_smb2, user.c_str());
@@ -98,7 +98,24 @@ public:
         {
             smb2_set_domain(m_smb2, domain.c_str());
         }
-        smb2_set_security_mode(m_smb2, signing ? SMB2_NEGOTIATE_SIGNING_ENABLED : 0);
+        // signing: 0 = off, 1 = enabled (used if the server asks), 2 = required (fail rather than go unsigned)
+        if (signing < 0 || signing > 2 || encryption < 0 || encryption > 2)
+        {
+            throw std::invalid_argument("signing and encryption must be 0, 1 or 2");
+        }
+        smb2_set_security_mode(m_smb2, signing == 2 ? (SMB2_NEGOTIATE_SIGNING_ENABLED | SMB2_NEGOTIATE_SIGNING_REQUIRED)
+                                                    : (signing == 1 ? SMB2_NEGOTIATE_SIGNING_ENABLED : 0));
+        smb2_set_sign(m_smb2, signing == 2 ? 1 : 0);
+        // encryption: 0 = auto (libsmb2's default: use it if the server/share demands it),
+        //             1 = off (never), 2 = required (SMB 3 encryption or fail)
+        if (encryption == 1)
+        {
+            smb2_set_seal(m_smb2, 0);
+        }
+        else if (encryption == 2)
+        {
+            smb2_set_seal(m_smb2, 1);
+        }
         if (timeout > 0)
         {
             smb2_set_timeout(m_smb2, timeout);
@@ -1234,7 +1251,7 @@ PYBIND11_MODULE(_libsmb2, m)
     py::class_<Session>(m, "Session")
         .def(py::init<>())
         .def("connect", &Session::connect, py::arg("server"), py::arg("share"), py::arg("user"), py::arg("password"),
-             py::arg("domain") = "", py::arg("signing") = true, py::arg("timeout") = 0)
+             py::arg("domain") = "", py::arg("signing") = 1, py::arg("encryption") = 0, py::arg("timeout") = 0)
         .def("disconnect", &Session::disconnect)
         .def_property("client_guid", &Session::client_guid, &Session::set_client_guid)
         .def("abort", &Session::abort)

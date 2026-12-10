@@ -170,6 +170,38 @@ class Session(_Session):
         self.disconnect()
         return False
 
+    _SIGNING = {False: 0, "off": 0, True: 1, "enabled": 1, "required": 2}
+    _ENCRYPTION = {None: 0, "auto": 0, False: 1, "off": 1, "required": 2, True: 2}
+
+    def connect(self, server, share, user, password, domain="", signing=True, timeout=0, encryption="auto"):
+        """Connect to //server/share.
+
+        signing:    "off" | "enabled" (default; used if the server asks) | "required" (fail instead of going
+                    unsigned). True/False mean "enabled"/"off".
+        encryption: "auto" (default; SMB 3 encryption is used when the server or share demands it) | "off"
+                    (never; fails against a server/share that mandates it) | "required" (SMB 3 encryption or
+                    fail). True/False mean "required"/"off".
+        """
+        try:
+            sign_mode = self._SIGNING[signing]
+            enc_mode = self._ENCRYPTION[encryption]
+        except (KeyError, TypeError):
+            raise ValueError("signing must be 'off', 'enabled' or 'required'; "
+                             "encryption must be 'auto', 'off' or 'required'") from None
+        self._signing_policy = ("off", "enabled", "required")[sign_mode]
+        self._encryption_policy = ("auto", "off", "required")[enc_mode]
+        super().connect(server, share, user, password, domain, sign_mode, enc_mode, timeout)
+
+    @property
+    def signing_policy(self) -> str:
+        """The signing mode requested at connect(): "off", "enabled" or "required"."""
+        return getattr(self, "_signing_policy", "enabled")
+
+    @property
+    def encryption_policy(self) -> str:
+        """The encryption mode requested at connect(): "auto", "off" or "required"."""
+        return getattr(self, "_encryption_policy", "auto")
+
     # ------------------------------------------------------------------ create / close
     def create_async(self, path: str = "", *, desired_access: int = constants.FILE_READ_DATA | constants.FILE_READ_ATTRIBUTES,
                      file_attributes: int = 0, share_access: int = constants.FILE_SHARE_ALL,
