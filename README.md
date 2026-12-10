@@ -34,6 +34,20 @@ source .venv/bin/activate
 
 Manual install: `pip install .` inside a virtualenv.
 
+## Signing and encryption
+
+```python
+s.connect(server, share, user, password,
+          signing="required",       # "off" | "enabled" (default) | "required"
+          encryption="required")    # "auto" (default) | "off" | "required"
+```
+
+- `signing="required"` fails the connection instead of continuing unsigned. `True`/`False` still work and mean `"enabled"`/`"off"`.
+- `encryption="required"` demands SMB 3 encryption and fails if the server doesn't negotiate it. `"off"` never uses it, so it fails against a server or share that mandates encryption. `"auto"` keeps libsmb2's default: encryption is used when the server or share demands it.
+- `s.signing_policy` and `s.encryption_policy` return what was requested. libsmb2 has no public call to read back whether
+  signing or encryption ended up active, so these report the requested policy rather than the negotiated state;
+  `s.dialect()` shows the negotiated SMB version.
+
 ## Quick start
 
 ```python
