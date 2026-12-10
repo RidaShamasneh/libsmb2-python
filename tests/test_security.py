@@ -109,6 +109,6 @@ def test_live_reconnect_with_auto_resets_encryption():
         s.disconnect()
         pytest.skip("SMB_ENCRYPTED_SHARE accepted an unencrypted connection; it doesn't require encryption")
 
-    connect(s, "auto")                     # used to fail: "off" stayed in effect on the reused context
+    connect(s, "auto")                     # Verify that "auto" works on the same session after the rejected "off" attempt.
     assert s.encryption_policy == "auto"
     s.disconnect()
