@@ -69,20 +69,17 @@ Raw requests raise `SMBError`, an `OSError` that also carries `nt_status`.
 ## Raw requests
 
 ```python
-from libsmb2 import Session, constants as C, createctx as X
-import uuid
+from libsmb2 import Session, LeaseState, constants as C, createctx as X
 
 with Session() as s:
     s.connect("server.example.com", "share", "user", "password")
 
     # CREATE with create contexts: ask for a lease and the maximal access
-    key = uuid.uuid4().bytes
-    ctx = (X.ContextBuilder()
-           .lease(key, C.LEASE_READ_CACHING | C.LEASE_HANDLE_CACHING)
-           .maximal_access())
+    ctx = X.ContextBuilder().maximal_access()
     h = s.create("data.bin", desired_access=C.GENERIC_READ | C.GENERIC_WRITE,
-                 disposition=C.FILE_OPEN_IF, oplock=C.OPLOCK_LEASE, contexts=ctx)
-    lease = X.decode_lease(X.find_context(h.parse_contexts(), X.LEASE))
+                 disposition=C.FILE_OPEN_IF, contexts=ctx,
+                 lease_state=LeaseState.READ | LeaseState.HANDLE)   # adds the lease context for you
+    lease = h.lease                       # what the server granted; None if no lease was given
 
     # byte-range lock, then release
     s.lock(h.file_id, [(0, 100, C.LOCKFLAG_EXCLUSIVE | C.LOCKFLAG_FAIL_IMMEDIATELY)])
@@ -98,6 +95,29 @@ with Session() as s:
         print(change.action, change.name)
     s.close(d.file_id)
 ```
+
+### Oplocks and leases
+
+Ask for a lease when you open a file, and read back what the server granted:
+
+```python
+from libsmb2 import LeaseState, OplockLevel
+
+h = s.create("data.bin", disposition=C.FILE_OPEN_IF,
+             desired_access=C.FILE_READ_DATA | C.FILE_WRITE_DATA,
+             lease_state=LeaseState.READ | LeaseState.HANDLE)    # "RH"
+if h.oplock_level == OplockLevel.LEASE:
+    print(h.lease.state.letters, h.lease.key.hex())             # e.g. "RH", the key it was opened with
+```
+
+* `lease_state` sets `oplock` to `OPLOCK_LEASE` and adds the lease context for you. Your own `contexts` are
+  kept. Pass `lease_key=` (16 bytes) to share one lease between several opens, or leave it out for a random
+  key. `lease_version=1` is for servers limited to SMB 2.1; the default, 2, adds an epoch.
+* Servers accept the states R, RW, RH and RWH for files and R, RH for directories. The server may grant less
+  than you asked for, or nothing: check `h.lease` (`None` means no lease) and `h.oplock_level`.
+* Classic oplocks: pass `oplock=OplockLevel.II`, `.EXCLUSIVE` or `.BATCH`. The granted level is in
+  `h.oplock_level`; it can be lower than requested.
+* `LeaseState.from_letters("RWH")` and `LeaseState.letters` convert to and from the short Windows form.
 
 ### Handle-based file operations
 
@@ -240,7 +260,7 @@ python utils/smb-cp.py smb://a/share/f smb://b/backup/f         # share to share
 ## Tests
 
 ```bash
-pytest tests/test_createctx.py tests/test_security_descriptors.py   # offline parts: no server needed
+pytest tests/test_createctx.py tests/test_security_descriptors.py tests/test_leases.py   # offline parts: no server needed
 SMB_SERVER=<host> SMB_SHARE=<share> SMB_USER=<user> SMB_PASSWORD=<password> pytest
 ```
 
