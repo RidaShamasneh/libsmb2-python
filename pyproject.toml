@@ -4,7 +4,7 @@ build-backend = "scikit_build_core.build"
 
 [project]
 name = "libsmb2"
-version = "7.0.0.post7"
+version = "7.0.0.post8"
 description = "Python bindings for libsmb2 (SMB2/3 client library)"
 requires-python = ">=3.8"
 authors = [{ name = "Rida Shamasneh", email = "ridahani@gmail.com" }]
