@@ -19,7 +19,9 @@ from . import constants
 from . import createctx
 from . import dirinfo
 from . import files
+from . import leases
 from . import security_descriptor
+from .leases import LeaseState, OplockLevel, new_lease_key
 from .files import SMBFile
 from .dirinfo import DirEntry, decode_directory_buffer
 from .security_descriptor import Ace, SecurityDescriptor
@@ -28,8 +30,8 @@ import socket as _socket  # noqa: F401  (importing it also starts Winsock on Win
 from ._libsmb2 import Session as _Session
 
 __all__ = ["Session", "Request", "SMBError", "NotifyOverflow", "CreateResult", "Change", "DirEntry", "SMBFile",
-           "Ace", "SecurityDescriptor", "decode_directory_buffer", "filetime_from_unix", "unix_from_filetime",
-           "constants", "createctx", "dirinfo", "security_descriptor"]
+           "Ace", "SecurityDescriptor", "LeaseState", "OplockLevel", "new_lease_key", "decode_directory_buffer",
+           "filetime_from_unix", "unix_from_filetime", "constants", "createctx", "dirinfo", "security_descriptor"]
 
 
 class SMBError(OSError):
@@ -59,6 +61,21 @@ class CreateResult(_CreateFields):
 
     def parse_contexts(self) -> List[Tuple[bytes, bytes]]:
         return createctx.parse_contexts(self.contexts)
+
+    @property
+    def lease(self) -> Optional["createctx.Lease"]:
+        """The lease the server granted (key, state, epoch...), or None if the reply carries none.
+        A reply with oplock_level == OPLOCK_LEASE and no lease context is a server error and raises ValueError."""
+        if not self.contexts:
+            return None
+        data = createctx.find_context(self.parse_contexts(), createctx.LEASE)
+        if data is None:
+            if self.oplock_level == constants.OPLOCK_LEASE:
+                raise ValueError("server granted OPLOCK_LEASE but sent no lease context")
+            return None
+        lease = createctx.decode_lease(data)
+        lease.state = leases.LeaseState(lease.state & 7)
+        return lease
 
 
 _FILETIME_EPOCH = 116444736000000000   # 100 ns ticks between 1601-01-01 and 1970-01-01
@@ -210,8 +227,23 @@ class Session(_Session):
                      file_attributes: int = 0, share_access: int = constants.FILE_SHARE_ALL,
                      disposition: int = constants.FILE_OPEN, options: int = 0,
                      oplock: int = constants.OPLOCK_NONE, impersonation: int = 2,
-                     contexts: Union[bytes, "createctx.ContextBuilder", None] = None) -> Request:
-        """Queue a CREATE. `contexts` is encoded bytes or a ContextBuilder."""
+                     contexts: Union[bytes, "createctx.ContextBuilder", None] = None,
+                     lease_state: Optional[int] = None, lease_key: Optional[bytes] = None,
+                     lease_version: int = 2) -> Request:
+        """Queue a CREATE. `contexts` is encoded bytes or a ContextBuilder.
+
+        lease_state asks for a lease (LeaseState flags). It sets oplock to OPLOCK_LEASE and adds the lease
+        context to `contexts` for you; lease_key is its 16-byte key (random if omitted; the granted key is in
+        result.lease.key); use lease_version=1 against a server limited to SMB 2.1. It cannot be combined with
+        a real oplock level or with a lease already in `contexts`."""
+        if lease_state is None:
+            if lease_key is not None:
+                raise ValueError("lease_key needs lease_state")
+        else:
+            if oplock not in (constants.OPLOCK_NONE, constants.OPLOCK_LEASE):
+                raise ValueError("lease_state cannot be combined with an oplock level; leave oplock unset")
+            contexts, _ = leases.add_lease(contexts, lease_key, lease_state, lease_version)
+            oplock = constants.OPLOCK_LEASE
         if isinstance(contexts, createctx.ContextBuilder):
             contexts = contexts.build()
         rid = self.submit_create(_smb_path(path), desired_access, file_attributes, share_access, disposition,
