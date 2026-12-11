@@ -40,6 +40,24 @@ def test_ack_needs_a_connection():
         Session().ack_lease_break_async(bytes(16), C.LEASE_NONE)
 
 
+def test_wait_for_break_skips_on_encrypted_session():
+    class Fake:
+        def poll_breaks(self, timeout):
+            raise ConnectionResetError(104, "Unencrypted PDU received on an encrypted session")
+
+    with pytest.raises(pytest.skip.Exception, match="requires encryption"):
+        _wait_for_break(Fake(), LeaseBreak)
+
+
+def test_wait_for_break_reraises_other_connection_errors():
+    class Fake:
+        def poll_breaks(self, timeout):
+            raise ConnectionResetError(104, "connection is broken")
+
+    with pytest.raises(ConnectionResetError):
+        _wait_for_break(Fake(), LeaseBreak)
+
+
 def test_event_types_are_exported():
     assert libsmb2.OplockBreak is OplockBreak and libsmb2.LeaseBreak is LeaseBreak
     assert OplockBreak._fields == ("file_id", "level")
@@ -58,12 +76,30 @@ def _session():
     return s
 
 
+def _quiet(fn, *args, **kwargs):
+    """Cleanup that must not hide the real failure (or a skip) when the connection is already gone."""
+    try:
+        fn(*args, **kwargs)
+    except OSError:
+        pass
+
+
 def _wait_for_break(session, kind, seconds=10.0):
-    """Service `session` until a break of `kind` arrives; return it, or None."""
+    """Service `session` until a break of `kind` arrives; return it, or None.
+
+    Skips the test when the server forces encryption: libsmb2 drops the connection when the (unencrypted)
+    break notification arrives on an encrypted session."""
     import time
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        for ev in session.poll_breaks(0.25):
+        try:
+            events = session.poll_breaks(0.25)
+        except ConnectionResetError as e:
+            if "Unencrypted PDU" in str(e):
+                pytest.skip("server requires encryption; libsmb2 cannot receive break notifications on an "
+                            "encrypted session")
+            raise
+        for ev in events:
             if isinstance(ev, kind):
                 return ev
     return None
@@ -101,12 +137,12 @@ def test_live_lease_break(policy):
         other.close(h2.file_id, timeout=10)
     finally:
         if other_req is not None:
-            other_req.cancel()
+            _quiet(other_req.cancel)
         if h is not None:
-            holder.close(h.file_id, timeout=10)
-        holder.unlink(name)
-        other.disconnect()
-        holder.disconnect()
+            _quiet(holder.close, h.file_id, timeout=10)
+        _quiet(holder.unlink, name)
+        _quiet(other.disconnect)
+        _quiet(holder.disconnect)
 
 
 @live
@@ -133,12 +169,12 @@ def test_live_oplock_break(policy):
         other.close(h2.file_id, timeout=10)
     finally:
         if other_req is not None:
-            other_req.cancel()
+            _quiet(other_req.cancel)
         if h is not None:
-            holder.close(h.file_id, timeout=10)
-        holder.unlink(name)
-        other.disconnect()
-        holder.disconnect()
+            _quiet(holder.close, h.file_id, timeout=10)
+        _quiet(holder.unlink, name)
+        _quiet(other.disconnect)
+        _quiet(holder.disconnect)
 
 
 @live
@@ -175,9 +211,9 @@ def test_live_lease_break_after_a_failed_connect_attempt():
         other.close(h2.file_id, timeout=10)
     finally:
         if other_req is not None:
-            other_req.cancel()
+            _quiet(other_req.cancel)
         if h is not None:
-            holder.close(h.file_id, timeout=10)
-        holder.unlink(name)
-        other.disconnect()
-        holder.disconnect()
+            _quiet(holder.close, h.file_id, timeout=10)
+        _quiet(holder.unlink, name)
+        _quiet(other.disconnect)
+        _quiet(holder.disconnect)
