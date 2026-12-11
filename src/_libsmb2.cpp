@@ -21,6 +21,8 @@
 #include <deque>
 #include <cstring>
 #include <map>
+#include <mutex>
+#include <deque>
 #include <iterator>
 #include <memory>
 #include <stdexcept>
@@ -69,6 +71,15 @@ public:
         {
             raise_oserror(ENOMEM, "smb2_init_context failed");
         }
+        install_break_hooks(m_smb2);
+    }
+
+    // The break callback has no user pointer, so it finds this Session through the context's opaque pointer.
+    // Every libsmb2 context this Session ever owns needs both, including the fresh ones renew_context() makes.
+    void install_break_hooks(smb2_context* ctx)
+    {
+        smb2_set_opaque(ctx, this);
+        smb2_set_oplock_or_lease_break_callback(ctx, &Session::break_callback);
     }
 
     ~Session()
@@ -162,6 +173,7 @@ public:
         {
             smb2_set_timeout(fresh, m_timeout);
         }
+        install_break_hooks(fresh);
         // Requests still pending on the old context are completed with an error by the destroy call
         // (m_pending is still alive).
         smb2_destroy_context(m_smb2);
@@ -651,6 +663,74 @@ public:
         return enqueue(std::move(p), pdu);
     }
 
+    // ---- oplock / lease breaks ------------------------------------------------------------------------------
+    // The server can take back caching rights at any time by sending a break notification. libsmb2 hands it to
+    // break_callback() while the session is being serviced; the notification is queued here for Python and the
+    // acknowledgement follows break_policy: 0 = release everything, 1 = keep what the server still allows,
+    // 2 = leases only: do not acknowledge, the application calls submit_lease_break_ack() itself.
+    py::list take_breaks()
+    {
+        std::deque<BreakEvent> events;
+        {
+            std::lock_guard<std::mutex> g(m_break_mutex);
+            events.swap(m_breaks);
+        }
+        py::list out;
+        for (const auto& e : events)
+        {
+            py::dict d;
+            if (e.lease)
+            {
+                d["type"] = "lease";
+                d["lease_key"] = py::bytes(e.key);
+                d["epoch"] = e.epoch;
+                d["flags"] = e.flags;
+                d["current_state"] = e.current_state;
+                d["new_state"] = e.new_state;
+                d["reason"] = e.reason;
+                d["access_mask_hint"] = e.access_hint;
+                d["share_mask_hint"] = e.share_hint;
+            }
+            else
+            {
+                d["type"] = "oplock";
+                d["file_id"] = py::bytes(e.key);
+                d["level"] = e.oplock_level;
+            }
+            out.append(d);
+        }
+        return out;
+    }
+
+    int break_policy() const { return m_break_policy.load(); }
+
+    void set_break_policy(int policy)
+    {
+        if (policy < 0 || policy > 2)
+        {
+            throw py::value_error("break policy must be 0 (release), 1 (accept) or 2 (manual)");
+        }
+        m_break_policy = policy;
+    }
+
+    // Acknowledge a lease break yourself (break policy "manual"). `state` must be within what the notification
+    // allowed (its new_state); LEASE_NONE gives everything up.
+    uint64_t submit_lease_break_ack(const py::bytes& lease_key, uint32_t state)
+    {
+        require_idle_connected();
+        const std::string k = lease_key;
+        if (k.size() != SMB2_LEASE_KEY_SIZE)
+        {
+            throw py::value_error("lease key must be exactly 16 bytes");
+        }
+        auto p = make_pending(KIND_LEASE_BREAK);
+        smb2_lease_break_acknowledgement req{};
+        std::memcpy(req.lease_key, k.data(), SMB2_LEASE_KEY_SIZE);
+        req.lease_state = state;
+        smb2_pdu* pdu = smb2_cmd_lease_break_async(m_smb2, &req, &Session::on_done, p.get());
+        return enqueue(std::move(p), pdu);
+    }
+
     uint32_t max_read_size() const { require_context(); return smb2_get_max_read_size(m_smb2); }
     uint32_t max_write_size() const { require_context(); return smb2_get_max_write_size(m_smb2); }
     uint16_t dialect() const { require_context(); return smb2_get_dialect(m_smb2); }
@@ -753,7 +833,7 @@ public:
         py::dict d;
         static const char* names[] = {"create", "close", "notify", "ioctl", "lock", "echo", "cancel",
                                       "query_info", "set_info", "query_directory", "read", "write", "flush",
-                                      "query_security"};
+                                      "query_security", "lease_break"};
         d["kind"] = names[p->kind];
         d["status"] = p->status;   // NT status, 0 = success
         d["errno"] = p->status ? nterror_to_errno(p->status) : 0;
@@ -841,7 +921,7 @@ private:
 
     enum Kind { KIND_CREATE, KIND_CLOSE, KIND_NOTIFY, KIND_IOCTL, KIND_LOCK, KIND_ECHO, KIND_CANCEL,
                 KIND_QUERY_INFO, KIND_SET_INFO, KIND_QUERY_DIR, KIND_READ, KIND_WRITE, KIND_FLUSH,
-                KIND_QUERY_SECURITY };
+                KIND_QUERY_SECURITY, KIND_LEASE_BREAK };
 
     // A queried security descriptor, copied out of libsmb2's reply inside on_done (no Python there).
     struct SidRec
@@ -1234,6 +1314,72 @@ private:
         default:
             break;
         }
+    }
+
+    struct BreakEvent
+    {
+        bool lease = false;
+        std::string key;                  // file id (oplock) or lease key (lease)
+        uint8_t oplock_level = 0;         // oplock: the level the server allows from now on
+        uint16_t epoch = 0;
+        uint32_t flags = 0, current_state = 0, new_state = 0, reason = 0, access_hint = 0, share_hint = 0;
+    };
+    std::mutex m_break_mutex;
+    std::deque<BreakEvent> m_breaks;      // bounded: the oldest is dropped past 256
+    std::atomic<int> m_break_policy{0};
+
+    // MS-SMB2 2.2.23.2: the client acknowledges a lease break only when the server sets this flag.
+    static constexpr uint32_t LEASE_BREAK_ACK_REQUIRED = 0x01;
+
+    // Runs inside smb2_service() with the GIL released: copy, never call Python.
+    static void break_callback(smb2_context* smb2, int status, smb2_oplock_or_lease_break_reply* rep,
+                               uint8_t* new_oplock_level, uint32_t* new_lease_state)
+    {
+        Session* self = static_cast<Session*>(smb2_get_opaque(smb2));
+        if (!self || status != 0 || !rep)
+        {
+            return;
+        }
+        const int policy = self->m_break_policy.load();
+        BreakEvent e;
+        if (rep->break_type == SMB2_BREAK_TYPE_OPLOCK_NOTIFICATION)
+        {
+            e.key.assign(reinterpret_cast<const char*>(rep->lock.oplock.file_id), SMB2_FD_SIZE);
+            e.oplock_level = rep->lock.oplock.oplock_level;
+            // libsmb2 acknowledges oplock breaks itself as soon as this returns, so "manual" cannot apply.
+            *new_oplock_level = (policy == 1) ? e.oplock_level : SMB2_OPLOCK_LEVEL_NONE;
+        }
+        else if (rep->break_type == SMB2_BREAK_TYPE_LEASE_NOTIFICATION)
+        {
+            const auto& l = rep->lock.lease;
+            e.lease = true;
+            e.key.assign(reinterpret_cast<const char*>(l.lease_key), SMB2_LEASE_KEY_SIZE);
+            e.epoch = l.new_epoch;
+            e.flags = l.flags;
+            e.current_state = l.current_lease_state;
+            e.new_state = l.new_lease_state;
+            e.reason = l.break_reason;
+            e.access_hint = l.access_mask_hint;
+            e.share_hint = l.share_mask_hint;
+            if (!(l.flags & LEASE_BREAK_ACK_REQUIRED) || policy == 2)
+            {
+                *new_lease_state = SMB2_LEASE_STATE_NO_AUTO_ACK;
+            }
+            else
+            {
+                *new_lease_state = (policy == 1) ? l.new_lease_state : SMB2_LEASE_NONE;
+            }
+        }
+        else
+        {
+            return;                       // the server's answer to an acknowledgement: nothing to report
+        }
+        std::lock_guard<std::mutex> g(self->m_break_mutex);
+        if (self->m_breaks.size() >= 256)
+        {
+            self->m_breaks.pop_front();
+        }
+        self->m_breaks.push_back(std::move(e));
     }
 
     std::unique_ptr<Pending> make_pending(Kind kind)
@@ -1635,6 +1781,9 @@ PYBIND11_MODULE(_libsmb2, m)
         .def("is_done", &Session::is_done, py::arg("request_id"))
         .def("pending_count", &Session::pending_count)
         .def("poll", &Session::poll, py::arg("timeout_ms") = 0)
+        .def("take_breaks", &Session::take_breaks)
+        .def_property("break_policy", &Session::break_policy, &Session::set_break_policy)
+        .def("submit_lease_break_ack", &Session::submit_lease_break_ack, py::arg("lease_key"), py::arg("state"))
         .def("wait", &Session::wait, py::arg("request_id"), py::arg("timeout_ms") = -1)
         .def("take", &Session::take, py::arg("request_id"))
         .def("set_timeout", &Session::set_timeout, py::arg("seconds"))

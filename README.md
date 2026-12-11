@@ -35,6 +35,31 @@ source .venv/bin/activate
 
 Manual install: `pip install .` inside a virtualenv.
 
+## Oplock and lease breaks
+
+A server can take back caching rights (an oplock or a lease) whenever another client wants the file. The break
+arrives while the session is serviced, that is inside `result()`/`wait()` or `poll()`.
+
+```python
+s.break_policy = "manual"                       # "release" (default) | "accept" | "manual"
+h = s.create(path, oplock=libsmb2.OPLOCK_LEASE,
+             contexts=ContextBuilder().lease(key, LEASE_READ_CACHING | LEASE_WRITE_CACHING))
+for ev in s.poll_breaks(timeout=5):             # services the session for up to 5 s
+    if isinstance(ev, libsmb2.LeaseBreak) and ev.ack_required:
+        ...flush what you cached...
+        s.ack_lease_break(ev.lease_key, ev.new_state)
+```
+
+- `LeaseBreak` carries the lease key, the current and new state, the epoch and `ack_required`. `OplockBreak` carries the
+  file id and the level you may keep.
+- **Acknowledging.** `"release"` gives up all caching, `"accept"` keeps what the server still allows, and `"manual"`
+  leaves lease acknowledgements to you (`ack_lease_break`). A lease break the server does not mark as needing an
+  acknowledgement is never acknowledged.
+- **Oplocks cannot be acknowledged late.** libsmb2 acknowledges an oplock break itself the moment it arrives, so with
+  `"manual"` oplocks are released. If you need to flush before acknowledging, use a lease.
+- **asyncio.** `await a.next_break(timeout)` and `async for ev in a.breaks()` watch the connection even when no request is
+  outstanding, and `await a.ack_lease_break(key, state)` acknowledges.
+
 ## Signing and encryption
 
 ```python
@@ -69,20 +94,17 @@ Raw requests raise `SMBError`, an `OSError` that also carries `nt_status`.
 ## Raw requests
 
 ```python
-from libsmb2 import Session, constants as C, createctx as X
-import uuid
+from libsmb2 import Session, LeaseState, constants as C, createctx as X
 
 with Session() as s:
     s.connect("server.example.com", "share", "user", "password")
 
     # CREATE with create contexts: ask for a lease and the maximal access
-    key = uuid.uuid4().bytes
-    ctx = (X.ContextBuilder()
-           .lease(key, C.LEASE_READ_CACHING | C.LEASE_HANDLE_CACHING)
-           .maximal_access())
+    ctx = X.ContextBuilder().maximal_access()
     h = s.create("data.bin", desired_access=C.GENERIC_READ | C.GENERIC_WRITE,
-                 disposition=C.FILE_OPEN_IF, oplock=C.OPLOCK_LEASE, contexts=ctx)
-    lease = X.decode_lease(X.find_context(h.parse_contexts(), X.LEASE))
+                 disposition=C.FILE_OPEN_IF, contexts=ctx,
+                 lease_state=LeaseState.READ | LeaseState.HANDLE)   # adds the lease context for you
+    lease = h.lease                       # what the server granted; None if no lease was given
 
     # byte-range lock, then release
     s.lock(h.file_id, [(0, 100, C.LOCKFLAG_EXCLUSIVE | C.LOCKFLAG_FAIL_IMMEDIATELY)])
@@ -98,6 +120,29 @@ with Session() as s:
         print(change.action, change.name)
     s.close(d.file_id)
 ```
+
+### Oplocks and leases
+
+Ask for a lease when you open a file, and read back what the server granted:
+
+```python
+from libsmb2 import LeaseState, OplockLevel
+
+h = s.create("data.bin", disposition=C.FILE_OPEN_IF,
+             desired_access=C.FILE_READ_DATA | C.FILE_WRITE_DATA,
+             lease_state=LeaseState.READ | LeaseState.HANDLE)    # "RH"
+if h.oplock_level == OplockLevel.LEASE:
+    print(h.lease.state.letters, h.lease.key.hex())             # e.g. "RH", the key it was opened with
+```
+
+* `lease_state` sets `oplock` to `OPLOCK_LEASE` and adds the lease context for you. Your own `contexts` are
+  kept. Pass `lease_key=` (16 bytes) to share one lease between several opens, or leave it out for a random
+  key. `lease_version=1` is for servers limited to SMB 2.1; the default, 2, adds an epoch.
+* Servers accept the states R, RW, RH and RWH for files and R, RH for directories. The server may grant less
+  than you asked for, or nothing: check `h.lease` (`None` means no lease) and `h.oplock_level`.
+* Classic oplocks: pass `oplock=OplockLevel.II`, `.EXCLUSIVE` or `.BATCH`. The granted level is in
+  `h.oplock_level`; it can be lower than requested.
+* `LeaseState.from_letters("RWH")` and `LeaseState.letters` convert to and from the short Windows form.
 
 ### Handle-based file operations
 
@@ -240,7 +285,7 @@ python utils/smb-cp.py smb://a/share/f smb://b/backup/f         # share to share
 ## Tests
 
 ```bash
-pytest tests/test_createctx.py tests/test_security_descriptors.py   # offline parts: no server needed
+pytest tests/test_createctx.py tests/test_security_descriptors.py tests/test_leases.py   # offline parts: no server needed
 SMB_SERVER=<host> SMB_SHARE=<share> SMB_USER=<user> SMB_PASSWORD=<password> pytest
 ```
 
