@@ -35,6 +35,31 @@ source .venv/bin/activate
 
 Manual install: `pip install .` inside a virtualenv.
 
+## Oplock and lease breaks
+
+A server can take back caching rights (an oplock or a lease) whenever another client wants the file. The break
+arrives while the session is serviced, that is inside `result()`/`wait()` or `poll()`.
+
+```python
+s.break_policy = "manual"                       # "release" (default) | "accept" | "manual"
+h = s.create(path, oplock=libsmb2.OPLOCK_LEASE,
+             contexts=ContextBuilder().lease(key, LEASE_READ_CACHING | LEASE_WRITE_CACHING))
+for ev in s.poll_breaks(timeout=5):             # services the session for up to 5 s
+    if isinstance(ev, libsmb2.LeaseBreak) and ev.ack_required:
+        ...flush what you cached...
+        s.ack_lease_break(ev.lease_key, ev.new_state)
+```
+
+- `LeaseBreak` carries the lease key, the current and new state, the epoch and `ack_required`. `OplockBreak` carries the
+  file id and the level you may keep.
+- **Acknowledging.** `"release"` gives up all caching, `"accept"` keeps what the server still allows, and `"manual"`
+  leaves lease acknowledgements to you (`ack_lease_break`). A lease break the server does not mark as needing an
+  acknowledgement is never acknowledged.
+- **Oplocks cannot be acknowledged late.** libsmb2 acknowledges an oplock break itself the moment it arrives, so with
+  `"manual"` oplocks are released. If you need to flush before acknowledging, use a lease.
+- **asyncio.** `await a.next_break(timeout)` and `async for ev in a.breaks()` watch the connection even when no request is
+  outstanding, and `await a.ack_lease_break(key, state)` acknowledges.
+
 ## Signing and encryption
 
 ```python

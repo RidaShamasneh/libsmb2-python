@@ -29,7 +29,7 @@ from .constants import *  # noqa: F401,F403  (re-exported for convenience)
 import socket as _socket  # noqa: F401  (importing it also starts Winsock on Windows, which libsmb2 needs)
 from ._libsmb2 import Session as _Session
 
-__all__ = ["Session", "Request", "SMBError", "NotifyOverflow", "CreateResult", "Change", "DirEntry", "SMBFile",
+__all__ = ["OplockBreak", "LeaseBreak", "Session", "Request", "SMBError", "NotifyOverflow", "CreateResult", "Change", "DirEntry", "SMBFile",
            "Ace", "SecurityDescriptor", "LeaseState", "OplockLevel", "new_lease_key", "decode_directory_buffer",
            "filetime_from_unix", "unix_from_filetime", "constants", "createctx", "dirinfo", "security_descriptor"]
 
@@ -126,6 +126,19 @@ def _raise(r: dict):
     base = NotifyOverflow if r["status"] == constants.STATUS_NOTIFY_ENUM_DIR else SMBError
     err = r["errno"] or _errno.EIO
     raise _exception_class(err, base)(err, r["message"] or f"status 0x{r['status']:08x}", r["status"])
+
+
+OplockBreak = _namedtuple("OplockBreak", "file_id level")
+OplockBreak.__doc__ = """The server is taking back an oplock. `level` is the oplock level you may keep (OPLOCK_NONE or
+OPLOCK_II). libsmb2 acknowledges oplock breaks itself right away, so you cannot delay that."""
+
+LeaseBreak = _namedtuple("LeaseBreak", "lease_key current_state new_state epoch flags reason access_mask_hint "
+                                       "share_mask_hint ack_required")
+LeaseBreak.__doc__ = """The server is reducing a lease from `current_state` to `new_state` (LEASE_* bits). When
+`ack_required` is true the server waits for an acknowledgement: it is sent for you unless break_policy is "manual",
+in which case call Session.ack_lease_break(lease_key, state) after flushing whatever you cached."""
+
+_BREAK_POLICIES = {"release": 0, "accept": 1, "manual": 2}
 
 
 class Request:
@@ -610,6 +623,48 @@ class Session(_Session):
         return _io.TextIOWrapper(buffered, encoding, errors, newline, line_buffering=(buffering == 1))
 
     # ------------------------------------------------------------------ misc
+    # ------------------------------------------------------------------ oplock / lease breaks
+    @property
+    def break_policy(self) -> str:
+        """How oplock/lease breaks are acknowledged: "release" (default; give up all caching), "accept" (keep what
+        the server still allows) or "manual" (leases only: you call ack_lease_break; oplock breaks are still
+        acknowledged by libsmb2, with "release")."""
+        return ("release", "accept", "manual")[_Session.break_policy.fget(self)]
+
+    @break_policy.setter
+    def break_policy(self, value: str) -> None:
+        try:
+            _Session.break_policy.fset(self, _BREAK_POLICIES[value])
+        except KeyError:
+            raise ValueError("break_policy must be 'release', 'accept' or 'manual'") from None
+
+    def take_breaks(self) -> list:
+        """Break notifications received since the last call, oldest first (OplockBreak / LeaseBreak). They arrive
+        while the session is serviced: inside wait()/result() or poll(). Use poll_breaks() to wait for one."""
+        out = []
+        for d in super().take_breaks():
+            if d["type"] == "lease":
+                out.append(LeaseBreak(d["lease_key"], d["current_state"], d["new_state"], d["epoch"], d["flags"],
+                                      d["reason"], d["access_mask_hint"], d["share_mask_hint"],
+                                      bool(d["flags"] & 0x01)))
+            else:
+                out.append(OplockBreak(d["file_id"], d["level"]))
+        return out
+
+    def poll_breaks(self, timeout: float = 0.0) -> list:
+        """Service the session for up to `timeout` seconds and return any break notifications."""
+        self.poll(int(timeout * 1000))
+        return self.take_breaks()
+
+    def ack_lease_break_async(self, lease_key: bytes, state: int = constants.LEASE_NONE) -> Request:
+        """Queue the acknowledgement of a lease break. `state` is what you keep; it must not exceed the
+        notification's new_state."""
+        return Request(self, self.submit_lease_break_ack(bytes(lease_key), state), lambda r: None)
+
+    def ack_lease_break(self, lease_key: bytes, state: int = constants.LEASE_NONE,
+                        timeout: Optional[float] = None) -> None:
+        self.ack_lease_break_async(lease_key, state).result(timeout)
+
     def echo_async(self) -> Request:
         return Request(self, self.submit_echo(), lambda r: None)
 

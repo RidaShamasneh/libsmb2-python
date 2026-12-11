@@ -89,6 +89,7 @@ class AsyncSession:
         self._writing = False
         self._tick = None
         self._busy = False        # connect()/disconnect() running in a worker thread
+        self._break_q: Optional[asyncio.Queue] = None      # created by the first next_break()
 
     # ------------------------------------------------------------------ lifecycle
     async def __aenter__(self) -> "AsyncSession":
@@ -121,6 +122,8 @@ class AsyncSession:
             if not fut.done():
                 fut.set_exception(ConnectionError("session closed"))
         self._futs.clear()
+        if self._break_q is not None:
+            self._break_q.put_nowait(ConnectionError("session closed"))   # wake whoever waits for a break
 
     # ------------------------------------------------------------------ event loop plumbing
     def _watch(self) -> None:
@@ -190,9 +193,12 @@ class AsyncSession:
         except BaseException as exc:                      # connection broke: fail everything outstanding
             self._complete_ready()
             self._fail_all(exc)
+            if self._break_q is not None:
+                self._break_q.put_nowait(exc)               # wake whoever waits for a break
             return
         self._complete_ready()
-        if self._futs:
+        self._collect_breaks()
+        if self._futs or self._break_q is not None:
             try:
                 self._sync_writer()
             except Exception as exc:
@@ -210,6 +216,11 @@ class AsyncSession:
                 fut.set_result(req._finish(result))
             except Exception as exc:
                 fut.set_exception(exc)
+
+    def _collect_breaks(self) -> None:
+        if self._break_q is not None:
+            for ev in self.session.take_breaks():
+                self._break_q.put_nowait(ev)
 
     def _fail_all(self, exc: BaseException) -> None:
         for rid, (_req, fut) in list(self._futs.items()):
@@ -240,6 +251,27 @@ class AsyncSession:
         return await self._submit(lambda: getattr(self.session, name + "_async")(*args, **kwargs))
 
     # ------------------------------------------------------------------ composite operations
+    async def next_break(self, timeout: Optional[float] = None):
+        """Wait for the next oplock/lease break notification (OplockBreak / LeaseBreak). Returns None if `timeout`
+        seconds pass first. The session is watched from the first call on, even with no request outstanding."""
+        if self._break_q is None:
+            self._break_q = asyncio.Queue()
+        self._watch()
+        self._collect_breaks()
+        try:
+            ev = await asyncio.wait_for(self._break_q.get(), timeout)
+        except asyncio.TimeoutError:
+            return None
+        if isinstance(ev, BaseException):
+            raise ev if isinstance(ev, Exception) else ConnectionError(str(ev))
+        return ev
+
+    async def breaks(self):
+        """Async generator of break notifications. Stops when the task is cancelled. Together with
+        break_policy = "manual", acknowledge leases with `await ack_lease_break(key, state)`."""
+        while True:
+            yield await self.next_break()
+
     async def notify(self, file_id: bytes, *, timeout: Optional[float] = None, **kwargs) -> List:
         """Wait for changes on a directory handle. Returns [] if `timeout` seconds pass first."""
         try:
@@ -412,6 +444,6 @@ def _make(name: str):
 # One awaitable per single-request operation that Session exposes as <name>_async.
 for _name in ("create", "close", "ioctl", "lock", "unlock", "echo", "query_info", "set_times", "set_end_of_file",
               "set_delete_on_close", "rename_handle", "link_handle", "read", "write", "flush", "query_security",
-              "set_security"):
+              "set_security", "ack_lease_break"):
     setattr(AsyncSession, _name, _make(_name))
 del _name
