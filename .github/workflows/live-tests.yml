@@ -60,8 +60,6 @@ jobs:
     # 127.0.0.1.
     runs-on: windows-2022
     timeout-minutes: 40
-    # Informational until the first green run on master; then delete this line so a failure blocks the PR.
-    continue-on-error: true
     env:
       SMB_SERVER: 127.0.0.1
       SMB_SHARE: testshare
