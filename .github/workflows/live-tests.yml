@@ -53,3 +53,45 @@ jobs:
           SMB_USER: ciuser
           SMB_PASSWORD: ci-pass
         run: pytest -v
+
+  windows:
+    # The same suite against the SMB server built into Windows: it grants leases and oplocks, keeps real ACLs
+    # and encrypts shares, so it covers what Samba does not. Both servers speak SMB over TCP port 445 on
+    # 127.0.0.1.
+    runs-on: windows-2022
+    timeout-minutes: 40
+    # Informational until the first green run on master; then delete this line so a failure blocks the PR.
+    continue-on-error: true
+    env:
+      SMB_SERVER: 127.0.0.1
+      SMB_SHARE: testshare
+      SMB_ENCRYPTED_SHARE: encshare
+      SMB_USER: ciuser
+      SMB_PASSWORD: Ci-pass-1234!
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Create a user and two shares (one encrypted)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pw = ConvertTo-SecureString $env:SMB_PASSWORD -AsPlainText -Force
+          New-LocalUser -Name $env:SMB_USER -Password $pw -PasswordNeverExpires -AccountNeverExpires | Out-Null
+          foreach ($d in "testshare", "encshare") {
+            New-Item -ItemType Directory -Path "C:\$d" | Out-Null
+            icacls "C:\$d" /grant "$($env:SMB_USER):(OI)(CI)M" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "icacls failed for $d" }
+          }
+          New-SmbShare -Name testshare -Path C:\testshare -FullAccess $env:SMB_USER | Out-Null
+          New-SmbShare -Name encshare -Path C:\encshare -FullAccess $env:SMB_USER -EncryptData $true | Out-Null
+          Get-SmbShare testshare, encshare | Format-Table Name, Path, EncryptData
+          Get-Service LanmanServer | Format-Table Name, Status
+          Get-SmbServerConfiguration | Format-List EnableSMB2Protocol, RequireSecuritySignature, EncryptData
+          Test-NetConnection -ComputerName 127.0.0.1 -Port 445 | Format-List TcpTestSucceeded
+      - run: pip install ".[test]"
+      - name: Full test suite
+        run: pytest -v -rs
