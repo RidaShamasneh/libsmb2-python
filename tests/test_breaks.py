@@ -49,6 +49,15 @@ def test_wait_for_break_skips_on_encrypted_session():
         _wait_for_break(Fake(), LeaseBreak)
 
 
+def test_wait_for_break_skips_on_windows_style_error():
+    class Fake:
+        def poll_breaks(self, timeout):
+            raise OSError(108, "Unencrypted PDU received on an encrypted session")
+
+    with pytest.raises(pytest.skip.Exception, match="requires encryption"):
+        _wait_for_break(Fake(), LeaseBreak)
+
+
 def test_wait_for_break_reraises_other_connection_errors():
     class Fake:
         def poll_breaks(self, timeout):
@@ -94,7 +103,7 @@ def _wait_for_break(session, kind, seconds=10.0):
     while time.monotonic() < deadline:
         try:
             events = session.poll_breaks(0.25)
-        except ConnectionResetError as e:
+        except OSError as e:                      # ConnectionResetError on Linux, a plain OSError (errno 108) on Windows
             if "Unencrypted PDU" in str(e):
                 pytest.skip("server requires encryption; libsmb2 cannot receive break notifications on an "
                             "encrypted session")
