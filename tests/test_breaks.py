@@ -7,6 +7,7 @@ import uuid
 import pytest
 
 import libsmb2
+from server_features import skip_if_unsupported
 from libsmb2 import LeaseBreak, OplockBreak, Session, constants as C, createctx as X
 
 SERVER = os.environ.get("SMB_SERVER")
@@ -222,7 +223,13 @@ def test_live_lease_break_on_encrypted_session():
         ev = _wait_for_break(holder, LeaseBreak)
         assert ev is not None, "no lease break arrived on the encrypted session"
         assert ev.lease_key == key
-        h2 = other_req.result(timeout=40)
+        try:
+            h2 = other_req.result(timeout=40)
+        except OSError as e:
+            # The break itself arrived (asserted above). Only this call may be skipped: a server that sends the
+            # interim STATUS_PENDING reply unencrypted (ksmbd) is not our bug, but the break above must work.
+            skip_if_unsupported("encrypted_interim_replies", e)
+            raise
         other_req = None
         other.close(h2.file_id, timeout=10)
     finally:

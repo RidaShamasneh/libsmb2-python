@@ -12,6 +12,7 @@ import uuid
 import pytest
 
 import libsmb2
+from server_features import requires_server_feature
 from libsmb2 import Session, SMBError, constants as C, createctx as X
 
 SERVER = os.environ.get("SMB_SERVER")
@@ -136,12 +137,16 @@ def test_lock_conflict_and_unlock(smb, new_file):
         smb.close(b.file_id, timeout=10)
 
 
+@requires_server_feature("change_notify")
 def test_notify_sees_new_file(smb):
     d = smb.open_directory("")
     name = f"n_{uuid.uuid4().hex}.txt"
     try:
         req = smb.notify_async(d.file_id, filter=C.NOTIFY_CHANGE_FILE_NAME)
-        assert not req.wait(0.3)                         # nothing happened yet
+        done = req.wait(0.3)
+        if done:
+            req.result(timeout=10)                       # raises if the server rejected the request
+        assert not done                                  # nothing happened yet
         smb.write_file(name, b"hello")                   # the sync helper also services the pending notify
         changes = req.result(timeout=10)
         assert any(c.name == name and c.action == C.ACTION_ADDED for c in changes), changes
@@ -153,6 +158,7 @@ def test_notify_sees_new_file(smb):
         smb.close(d.file_id, timeout=10)
 
 
+@requires_server_feature("change_notify")
 def test_notify_timeout_returns_empty(smb):
     d = smb.open_directory("")
     try:
@@ -163,6 +169,7 @@ def test_notify_timeout_returns_empty(smb):
         smb.close(d.file_id, timeout=10)
 
 
+@requires_server_feature("change_notify")
 def test_cancel_pending_notify(smb):
     d = smb.open_directory("")
     try:
@@ -171,7 +178,8 @@ def test_cancel_pending_notify(smb):
         req.cancel()
         with pytest.raises(SMBError) as ei:
             req.result(timeout=10)
-        assert ei.value.nt_status == C.STATUS_CANCELLED
+        if ei.value.nt_status != C.STATUS_CANCELLED:
+            raise ei.value                               # e.g. the server rejected the request outright
     finally:
         smb.close(d.file_id, timeout=10)
 
