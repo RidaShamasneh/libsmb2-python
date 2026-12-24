@@ -40,33 +40,6 @@ def test_ack_needs_a_connection():
         Session().ack_lease_break_async(bytes(16), C.LEASE_NONE)
 
 
-def test_wait_for_break_skips_on_encrypted_session():
-    class Fake:
-        def poll_breaks(self, timeout):
-            raise ConnectionResetError(104, "Unencrypted PDU received on an encrypted session")
-
-    with pytest.raises(pytest.skip.Exception, match="requires encryption"):
-        _wait_for_break(Fake(), LeaseBreak)
-
-
-def test_wait_for_break_skips_on_windows_style_error():
-    class Fake:
-        def poll_breaks(self, timeout):
-            raise OSError(108, "Unencrypted PDU received on an encrypted session")
-
-    with pytest.raises(pytest.skip.Exception, match="requires encryption"):
-        _wait_for_break(Fake(), LeaseBreak)
-
-
-def test_wait_for_break_reraises_other_connection_errors():
-    class Fake:
-        def poll_breaks(self, timeout):
-            raise ConnectionResetError(104, "connection is broken")
-
-    with pytest.raises(ConnectionResetError):
-        _wait_for_break(Fake(), LeaseBreak)
-
-
 def test_event_types_are_exported():
     assert libsmb2.OplockBreak is OplockBreak and libsmb2.LeaseBreak is LeaseBreak
     assert OplockBreak._fields == ("file_id", "level")
@@ -76,10 +49,10 @@ def test_event_types_are_exported():
 live = pytest.mark.skipif(not SERVER, reason="SMB_SERVER not set")
 
 
-def _session():
+def _session(share=None, **kwargs):
     s = Session()
     try:
-        s.connect(SERVER, SHARE, USER, PASSWORD, timeout=30)
+        s.connect(SERVER, share or SHARE, USER, PASSWORD, timeout=30, **kwargs)
     except OSError as e:
         pytest.skip(f"no SMB server available: {e}")
     return s
@@ -94,20 +67,11 @@ def _quiet(fn, *args, **kwargs):
 
 
 def _wait_for_break(session, kind, seconds=10.0):
-    """Service `session` until a break of `kind` arrives; return it, or None.
-
-    Skips the test when the server forces encryption: libsmb2 drops the connection when the (unencrypted)
-    break notification arrives on an encrypted session."""
+    """Service `session` until a break of `kind` arrives; return it, or None."""
     import time
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        try:
-            events = session.poll_breaks(0.25)
-        except OSError as e:                      # ConnectionResetError on Linux, a plain OSError (errno 108) on Windows
-            if "Unencrypted PDU" in str(e):
-                pytest.skip("server requires encryption; libsmb2 cannot receive break notifications on an "
-                            "encrypted session")
-            raise
+        events = session.poll_breaks(0.25)
         for ev in events:
             if isinstance(ev, kind):
                 return ev
@@ -214,6 +178,45 @@ def test_live_lease_break_after_a_failed_connect_attempt():
         other.poll(0)
         ev = _wait_for_break(holder, LeaseBreak)
         assert ev is not None, "no lease break arrived after the retried connect"
+        assert ev.lease_key == key
+        h2 = other_req.result(timeout=40)
+        other_req = None
+        other.close(h2.file_id, timeout=10)
+    finally:
+        if other_req is not None:
+            _quiet(other_req.cancel)
+        if h is not None:
+            _quiet(holder.close, h.file_id, timeout=10)
+        _quiet(holder.unlink, name)
+        _quiet(other.disconnect)
+        _quiet(holder.disconnect)
+
+
+ENCRYPTED_SHARE = os.environ.get("SMB_ENCRYPTED_SHARE")
+
+
+@live
+@pytest.mark.skipif(not ENCRYPTED_SHARE, reason="SMB_ENCRYPTED_SHARE (a share that requires encryption) not set")
+def test_live_lease_break_on_encrypted_session():
+    """Servers send break notifications unencrypted; libsmb2 must still accept them on an encrypted session."""
+    name = f"lease_{uuid.uuid4().hex}.txt"
+    key = os.urandom(16)
+    holder = _session(ENCRYPTED_SHARE, encryption="required")
+    other = _session(ENCRYPTED_SHARE, encryption="required")
+    h = other_req = None
+    try:
+        h = holder.create(name, desired_access=C.GENERIC_READ | C.GENERIC_WRITE, disposition=C.FILE_OPEN_IF,
+                          oplock=C.OPLOCK_LEASE, timeout=10,
+                          contexts=X.ContextBuilder().lease(key, C.LEASE_READ_CACHING | C.LEASE_WRITE_CACHING
+                                                            | C.LEASE_HANDLE_CACHING))
+        granted = X.find_context(X.parse_contexts(h.contexts), X.LEASE)
+        if granted is None or X.decode_lease(granted).state == C.LEASE_NONE:
+            pytest.skip("server did not grant a lease")
+        other_req = other.create_async(name, desired_access=C.GENERIC_READ | C.GENERIC_WRITE,
+                                       disposition=C.FILE_OPEN)
+        other.poll(0)
+        ev = _wait_for_break(holder, LeaseBreak)
+        assert ev is not None, "no lease break arrived on the encrypted session"
         assert ev.lease_key == key
         h2 = other_req.result(timeout=40)
         other_req = None
