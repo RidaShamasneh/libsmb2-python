@@ -57,11 +57,9 @@ for ev in s.poll_breaks(timeout=5):             # services the session for up to
   acknowledgement is never acknowledged.
 - **Oplocks cannot be acknowledged late.** libsmb2 acknowledges an oplock break itself the moment it arrives, so with
   `"manual"` oplocks are released. If you need to flush before acknowledging, use a lease.
-- **Encrypted sessions.** Breaks do not work on encrypted sessions. Both Samba and Windows send break notifications
-  unencrypted, and the bundled libsmb2 closes the connection when an unencrypted message arrives on an encrypted
-  session. This happens with `encryption="required"`, with a share that forces encryption, and with
-  `server smb encrypt = required`. The next call raises `OSError: Unencrypted PDU received on an encrypted session`
-  (`ConnectionResetError` on Linux, errno 108 on Windows). Use an unencrypted share if you need breaks.
+- **Encrypted and signed sessions.** Servers send break notifications unsigned and unencrypted. libsmb2 accepts them
+  on signed and encrypted sessions since the `socket: accept unsolicited break notifications` fix, which is in the
+  bundled libsmb2 from this release on.
 - **asyncio.** `await a.next_break(timeout)` and `async for ev in a.breaks()` watch the connection even when no request is
   outstanding, and `await a.ack_lease_break(key, state)` acknowledges.
 
