@@ -214,7 +214,11 @@ def test_live_lease_break_on_encrypted_session():
             pytest.skip("server did not grant a lease")
         other_req = other.create_async(name, desired_access=C.GENERIC_READ | C.GENERIC_WRITE,
                                        disposition=C.FILE_OPEN)
-        other.poll(0)
+        try:
+            other.poll(0)                      # may already receive the server's interim reply
+        except OSError as e:
+            skip_if_unsupported("encrypted_interim_replies", e)
+            raise
         ev = _wait_for_break(holder, LeaseBreak)
         assert ev is not None, "no lease break arrived on the encrypted session"
         assert ev.lease_key == key
