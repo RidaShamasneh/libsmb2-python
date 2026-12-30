@@ -7,6 +7,7 @@ import pytest
 
 from libsmb2 import SMBError
 from libsmb2.aio import AsyncSession
+from server_features import requires_server_feature
 
 SERVER = os.environ.get("SMB_SERVER")
 pytestmark = pytest.mark.skipif(not SERVER, reason="SMB_SERVER not set")
@@ -65,6 +66,7 @@ def test_scandir():
     run(main())
 
 
+@requires_server_feature("change_notify")
 def test_wait_for_cancels_notify():
     async def main():
         async with await _connect() as s:
